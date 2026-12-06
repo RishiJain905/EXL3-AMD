@@ -39,7 +39,7 @@ void exl3_packed_mid_wmma(const half* __restrict__ A, const uint16_t* __restrict
     for (int tile_k = begin; tile_k < end; ++tile_k)
     {
         const uint32_t* packed = (const uint32_t*)
-            (B + (tile_k * n_tiles + tile_n) * (16 * BITS));
+            (B + ((size_t) tile_k * n_tiles + tile_n) * (16 * BITS));
         FragB frag0, frag1;
         dq_dispatch<BITS, CB>(packed, lane << 3, frag0, frag1);
 
@@ -177,7 +177,7 @@ static bool exl3_packed_mid_try(const half* a, const uint16_t* b, void* c,
     if (m < 10 || m > 64 || k <= 0 || n <= 0 || k % 128 || n % 128) return false;
     if (cb != 0 && cb != 2) return false;
     if (cb == 0 && (bits < 2 || bits > 4)) return false;
-    if (cb == 2 && (bits < 2 || bits > 6)) return false;
+    if (cb == 2 && ((bits < 2 || bits > 6) && bits != 8)) return false;
     if (!suh || !ah || !svh) return false;
     #define PACKED_MID_TYPED(K, C) \
         if (fp32) exl3_packed_mid_launch<K, C, true>(a,b,c,m,k,n,suh,ah,svh,stream); \
@@ -194,6 +194,7 @@ static bool exl3_packed_mid_try(const half* a, const uint16_t* b, void* c,
         case 4: PACKED_MID_CB(4); break;
         case 5: PACKED_MID_TYPED(5, 2); break;
         case 6: PACKED_MID_TYPED(6, 2); break;
+        case 8: PACKED_MID_TYPED(8, 2); break;
     }
     #undef PACKED_MID_CB
     #undef PACKED_MID_TYPED

@@ -236,20 +236,20 @@ static void exl3_gemv_rdna_launch
     bool splitk = exl3_gemv_splitk_enabled() &&
         (n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES || exl3_quantlab_head_warps() > 1);
 
+    const bool lds_core = exl3_gemv_lds_core();
+
     int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
     int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
 
     // Single source for the LDS figure -- see exl3_gemv_kernel_rdna.hip.h
-    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block);
+    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block, lds_core);
 
     if (splitk)
     {
         warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
         num_blocks = n_tiles;
-        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block);
+        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block, lds_core);
     }
-
-    const bool lds_core = exl3_gemv_lds_core();
 
     #define LAUNCH_GEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
         if (c_fp32) { \
@@ -589,22 +589,27 @@ void exl3_gemv_graph_dot_kernel
     if (tile_n >= n_tiles) return;
 
     extern __shared__ char shared_mem[];
-    constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
-
-    float accum = lds_core
-        ? exl3_gemv_dot_tile<bits, cb>
-          (
-              pb->A_had, pb->B, size_k, n_tiles, tile_n, lane, my_sh_b,
-              my_sh_b_quant, 0, size_k / 16
-          )
-        : exl3_gemv_dot_tile_direct<bits, cb>
-          (
-              pb->A_had, pb->B, n_tiles, tile_n, lane, 0, size_k / 16
-          );
+    float accum;
+    if (lds_core)
+    {
+        constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+        accum = exl3_gemv_dot_tile<bits, cb>
+        (
+            pb->A_had, pb->B, size_k, n_tiles, tile_n, lane, my_sh_b,
+            my_sh_b_quant, 0, size_k / 16
+        );
+    }
+    else
+    {
+        accum = exl3_gemv_dot_tile_direct<bits, cb>
+        (
+            pb->A_had, pb->B, n_tiles, tile_n, lane, 0, size_k / 16
+        );
+    }
 
     if (lane < 16)
     {
@@ -637,9 +642,11 @@ void exl3_gemv_graph_dot_kernel_splitk
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
     half* sh_b_dq = (half*) shared_mem;
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    float* sh_red = lds_core
+        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
+        : (float*) shared_mem;
+    half* my_sh_b = lds_core ? (sh_b_dq + warp_id * 16 * SH_STRIDE) : nullptr;
+    uint16_t* my_sh_b_quant = lds_core ? (sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16) : nullptr;
 
     float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
     (
@@ -756,17 +763,17 @@ bool exl3_gemv_graph_try_launch
         bool splitk = exl3_gemv_splitk_enabled() &&
             (n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES || exl3_quantlab_head_warps() > 1);
 
+        const bool lds_core = exl3_gemv_lds_core();
+
         int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
         int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
-        size_t smem = exl3_gemv_smem_bytes(warps_per_block);
+        size_t smem = exl3_gemv_smem_bytes(warps_per_block, lds_core);
         if (splitk)
         {
             warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
             num_blocks = n_tiles;
-            smem = exl3_gemv_smem_bytes_splitk(warps_per_block);
+            smem = exl3_gemv_smem_bytes_splitk(warps_per_block, lds_core);
         }
-
-        const bool lds_core = exl3_gemv_lds_core();
 
         #define LAUNCH_GGEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
             if (c_fp32) { \

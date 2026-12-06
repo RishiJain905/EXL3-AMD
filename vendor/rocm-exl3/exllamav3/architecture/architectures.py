@@ -24,6 +24,7 @@ from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
 from .hy_v3 import HyV3Model
 from .hyperclovax import HyperClovaxModel
+from .inkling2_loop import Inkling2LoopModel
 from .iquestcoder import IQuestCoderModel
 from .laguna import LagunaModel
 from .lfm2_moe import Lfm2MoeModel
@@ -88,6 +89,7 @@ ARCHITECTURES = {
         HCXVisionV2Model,
         HyV3Model,
         HyperClovaxModel,
+        Inkling2LoopModel,
         IQuestCoderModel,
         LagunaModel,
         Lfm2MoeModel,

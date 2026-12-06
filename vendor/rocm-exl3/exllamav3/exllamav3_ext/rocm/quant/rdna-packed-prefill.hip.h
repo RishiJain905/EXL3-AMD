@@ -142,7 +142,7 @@ void exl3_packed_prefill_wmma(const half* __restrict__ A, const uint16_t* __rest
                 const int k_tile = k0 / 16 + ki;
                 const int tile_n = n0 / 16 + ni;
                 const uint32_t* packed = (const uint32_t*)
-                    (B + (k_tile * n_tiles + tile_n) * (16 * BITS));
+                    (B + ((size_t) k_tile * n_tiles + tile_n) * (16 * BITS));
                 FragB frag0, frag1;
                 dq_dispatch<BITS, CB>(packed, lane << 3, frag0, frag1);
 
@@ -198,7 +198,7 @@ void exl3_packed_prefill_wmma(const half* __restrict__ A, const uint16_t* __rest
                 const int k_tile = k0_next / 16 + ki;
                 const int tile_n = n0 / 16 + ni;
                 const uint32_t* packed = (const uint32_t*)
-                    (B + (k_tile * n_tiles + tile_n) * (16 * BITS));
+                    (B + ((size_t) k_tile * n_tiles + tile_n) * (16 * BITS));
                 FragB frag0_n, frag1_n;
                 dq_dispatch<BITS, CB>(packed, lane << 3, frag0_n, frag1_n);
 
@@ -351,7 +351,7 @@ static bool exl3_packed_prefill_try(const half* a, const uint16_t* b, void* c,
     if (m < 65 || m > 4096 || k <= 0 || n <= 0 || k % 128 || n % 128) return false;
     if (cb != 0 && cb != 2) return false;
     if (cb == 0 && (bits < 2 || bits > 4)) return false;
-    if (cb == 2 && (bits < 2 || bits > 6)) return false;
+    if (cb == 2 && ((bits < 2 || bits > 6) && bits != 8)) return false;
     if (!suh || !ah || !svh) return false;
     // half4 global loads need 8-byte bases (row pitches and tile offsets are
     // then provably aligned); scalar C stores need 4-byte alignment.
@@ -373,6 +373,7 @@ static bool exl3_packed_prefill_try(const half* a, const uint16_t* b, void* c,
         case 4: PACKED_PREFILL_CB(4); break;
         case 5: PACKED_PREFILL_TYPED(5, 2); break;
         case 6: PACKED_PREFILL_TYPED(6, 2); break;
+        case 8: PACKED_PREFILL_TYPED(8, 2); break;
     }
     #undef PACKED_PREFILL_CB
     #undef PACKED_PREFILL_TYPED

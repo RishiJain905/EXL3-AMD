@@ -1,0 +1,23 @@
+{
+  "quota-handoff-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/quota_handoff_guard.py",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/quota_handoff_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

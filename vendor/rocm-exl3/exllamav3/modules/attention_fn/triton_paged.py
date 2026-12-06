@@ -39,14 +39,17 @@ def _check_qc_codebook(codebook, q, k_bits, v_bits, polynomial=None):
         if polynomial is not None:
             raise ValueError("Polynomial cache decode requires a quantized codebook")
         return
-    if k_bits != 5 or v_bits != 5:
-        raise ValueError("Nonuniform cache attention currently requires two five-bit sides")
+    if not ((k_bits == 5 and v_bits == 5) or (k_bits == 4 and v_bits == 4)):
+        raise ValueError("Nonuniform cache attention currently requires symmetric four-bit or five-bit sides")
     _check_tensor("codebook", codebook, None)
     if codebook.dtype not in (torch.float16, torch.float32):
         raise ValueError("Cache codebook must use float16 or float32 entries")
-    if codebook.shape != (32,) or codebook.device != q.device:
-        raise ValueError("Cache codebook must contain 32 entries on the query device")
+    expected_entries = 1 << k_bits
+    if codebook.shape != (expected_entries,) or codebook.device != q.device:
+        raise ValueError(f"Cache codebook must contain {expected_entries} entries on the query device")
     if polynomial is not None:
+        if k_bits != 5 or v_bits != 5:
+            raise ValueError("Polynomial cache decode currently supports only five-bit codebooks")
         if (not isinstance(polynomial, tuple) or len(polynomial) != 2
                 or any(type(x) not in (int, float) or not math.isfinite(x) for x in polynomial)
                 or polynomial[0] <= 0 or polynomial[1] < 0
@@ -2495,7 +2498,7 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
         sinks=args.sinks,
         qc=(sk, sv, k_bits, v_bits),
         codebook=args.q_cache[6] if len(args.q_cache) >= 7 else None,
-        polynomial=args.q_cache[7] if len(args.q_cache) == 8 else None,
+        polynomial=args.q_cache[7] if len(args.q_cache) >= 8 else None,
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
         **options,
@@ -2532,7 +2535,7 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
         sinks=args.sinks,
         qc=(sk, sv, k_bits, v_bits),
         codebook=args.q_cache[6] if len(args.q_cache) >= 7 else None,
-        polynomial=args.q_cache[7] if len(args.q_cache) == 8 else None,
+        polynomial=args.q_cache[7] if len(args.q_cache) >= 8 else None,
         pre_appended_len=args.q_len,
         n_kv_heads_override=args.num_kv_heads,
         **_aster_qc_options(args, prefill=True),

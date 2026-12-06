@@ -163,8 +163,8 @@ class Cache:
                 attn.cache_layer_type(requested_type, requested_kwargs)
                 if hasattr(attn, "cache_layer_type") else (requested_type, requested_kwargs)
             )
-            if getattr(requested_type, "cache_format", None) == "aster5" and layer_type is not requested_type:
-                raise NotImplementedError("AsterKV currently requires standard per-head K/V cache geometry")
+            if getattr(requested_type, "cache_format", None) in ("aster5", "turbo4", "turbo4_qjl") and layer_type is not requested_type:
+                raise NotImplementedError(f"{requested_type.cache_format} currently requires standard per-head K/V cache geometry")
             for instance in self.model.get_layer_instances(attn.layer_idx):
                 self.layers[instance] = \
                     layer_type(self.config, attn, id(self), self.max_num_tokens, **layer_kwargs)

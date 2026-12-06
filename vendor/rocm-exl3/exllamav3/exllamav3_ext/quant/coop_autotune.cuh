@@ -12,6 +12,7 @@ struct CoopAutotuneCandidate
     int max_concurrency;
     int total_sms;
     int tag;
+    size_t smem = 0;
 };
 
 struct CoopAutotuneLaunch
@@ -21,6 +22,7 @@ struct CoopAutotuneLaunch
     int num_sms;
     int concurrency;
     int tag;
+    size_t smem = 0;
 };
 
 class CoopKernelAutotuner

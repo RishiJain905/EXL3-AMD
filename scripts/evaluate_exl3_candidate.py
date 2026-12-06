@@ -122,6 +122,8 @@ def parser():
                    help='Keep routed experts of the first N MoE layers on CPU')
     p.add_argument('-cmoe', '--cpu-moe', nargs='?', const='all', choices=('off', 'all'), default='off',
                    help='Offload every MoE layer experts to CPU; not dynamic caching')
+    p.add_argument('--moe-cpu-split', dest='moe_cpu_split', type=int, default=0,
+                   help='Offload tail K routed experts per MoE layer to CPU (overlapped with GPU experts)')
     p.add_argument('--moe-cpu-threads', type=int, default=None, help='CPU MoE worker threads, 1-256')
     _resources().add_allocator_arg(p)
     _cache_precision().add_cache_precision_args(p)
@@ -299,6 +301,11 @@ def main():
         extension = importlib.util.module_from_spec(spec)
         sys.modules['exllamav3_ext'] = extension
         spec.loader.exec_module(extension)
+        # Ensure spawned CPU MoE worker processes inherit prebuilt exllamav3_ext without JIT
+        cur_pp = os.environ.get('PYTHONPATH', '')
+        os.environ['PYTHONPATH'] = os.pathsep.join(
+            [str(args.extension_dir), str(args.source_dir)] + ([cur_pp] if cur_pp else [])
+        )
         from quantlab.methods.exl3.optimizations import configure_native
         status['native_optimizations'] = configure_native(binary,
             smallm_kernel=args.smallm_kernel, head_warps=args.head_warps,
@@ -325,26 +332,37 @@ def main():
         else:
             cfg = Config.from_directory(str(candidate))
         cpu_moe = (1 << 30) if args.cpu_moe == 'all' else args.n_cpu_moe
-        if cpu_moe:
+        cpu_split = getattr(args, 'moe_cpu_split', 0) or 0
+        if cpu_moe or cpu_split:
             text = raw_config.get('text_config', raw_config)
-            experts = text.get('num_experts', text.get('num_local_experts', 0)) or 0
+            experts = (
+                text.get('num_experts')
+                or text.get('num_local_experts')
+                or text.get('n_routed_experts')
+                or 0
+            )
             if not experts or not text.get('num_hidden_layers'):
                 raise ValueError('CPU MoE offload requires a block-sparse MoE model')
             extension = sys.modules.get('exllamav3_ext')
             for symbol in ('exl3_moe_cpu_make_layer', 'exl3_moe_cpu_forward'):
                 if extension is None or not hasattr(extension, symbol):
                     raise ValueError(f'Extension lacks CPU MoE symbol: {symbol}')
-            cfg.infer_params.moe_cpu_offload = min(cpu_moe, 1 << 30)
+            if cpu_split:
+                cfg.infer_params.moe_cpu_split = cpu_split
+            else:
+                cfg.infer_params.moe_cpu_offload = min(cpu_moe, 1 << 30)
             if args.moe_cpu_threads is not None:
                 cfg.infer_params.moe_cpu_threads = args.moe_cpu_threads
-            record('cpu_moe', layers=cfg.infer_params.moe_cpu_offload, threads=args.moe_cpu_threads)
-        max_context = raw_config.get('text_config', raw_config).get('max_position_embeddings')
+            record('cpu_moe', layers=cfg.infer_params.moe_cpu_offload, split=cpu_split, threads=args.moe_cpu_threads)
+        text_cfg = raw_config.get('text_config', raw_config)
+        max_context = text_cfg.get('max_position_embeddings') or text_cfg.get('model_max_length')
         if max_context is None or args.context > max_context:
             raise ValueError('Requested context exceeds or lacks model metadata limit')
         install(cfg, native_smallm=args.native_smallm, native_smallm_max_rows=args.native_smallm_max_rows,
                 native_attention=args.native_attention,
                 native_smallm_codebooks=status['native_optimizations']['smallm_codebooks'],
                 native_smallm_highbit=status['native_optimizations']['smallm_highbit_abi'] == 1,
+                native_smallm_k8=status['native_optimizations'].get('smallm_k8_abi') == 1,
                 native_packed_mid=status['native_optimizations']['packed_mid'],
                 native_packed_prefill=status['native_optimizations']['packed_prefill'])
         record('gemv_environment', values={k: os.environ.get(k) for k in (

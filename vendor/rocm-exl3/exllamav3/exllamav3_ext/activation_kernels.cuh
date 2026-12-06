@@ -128,6 +128,63 @@ __device__ __forceinline__ float _oai_swiglu(float g, float u, const float limit
     return (u + 1.0f) * glu;
 }
 
+// Inkling2 softcapped swiglu: gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * tanh(u / up_cap)
+__device__ __forceinline__ float _silu_softcap(float g, float u, const float gate_cap, const float up_cap)
+{
+    float sig = _sigmoid_fast_exp(g);
+    float gc = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+    float uc = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
+    return gc * sig * uc;
+}
+
+__global__ __launch_bounds__(NUM_THREADS)
+void silu_softcap_mul_kernel_h
+(
+    const half* __restrict__ x,
+    const half* __restrict__ y,
+    half* __restrict__ z,
+    const float gate_cap,
+    const float up_cap,
+    const size_t numel
+)
+{
+    size_t idx = (blockIdx.x * NUM_THREADS + threadIdx.x);
+    if (idx >= numel / 2) return;
+
+    half2 x2 = ((const half2*) x)[idx];
+    half2 y2 = ((const half2*) y)[idx];
+    float2 xf = __half22float2(x2);
+    float2 yf = __half22float2(y2);
+    xf.x = _silu_softcap(xf.x, yf.x, gate_cap, up_cap);
+    xf.y = _silu_softcap(xf.y, yf.y, gate_cap, up_cap);
+    half2 r = __float22half2_rn(xf);
+    r = clamp_half2_to_finite(r);
+    ((half2*) z)[idx] = r;
+}
+
+__global__ __launch_bounds__(NUM_THREADS)
+void silu_softcap_mul_kernel_f
+(
+    const float* __restrict__ x,
+    const float* __restrict__ y,
+    half* __restrict__ z,
+    const float gate_cap,
+    const float up_cap,
+    const size_t numel
+)
+{
+    size_t idx = (blockIdx.x * NUM_THREADS + threadIdx.x);
+    if (idx >= numel / 2) return;
+
+    float2 x2 = ((const float2*) x)[idx];
+    float2 y2 = ((const float2*) y)[idx];
+    x2.x = _silu_softcap(x2.x, y2.x, gate_cap, up_cap);
+    x2.y = _silu_softcap(x2.y, y2.y, gate_cap, up_cap);
+    half2 r = __float22half2_rn(x2);
+    r = clamp_half2_to_finite(r);
+    ((half2*) z)[idx] = r;
+}
+
 
 __device__ __forceinline__ half2 _sigmoid(half2 x)
 {

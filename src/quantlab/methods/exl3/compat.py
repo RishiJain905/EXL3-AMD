@@ -15,10 +15,14 @@ def smallm_supported(layer, rows=None):
     mul1 = getattr(layer, "mul1", None)
     codebook = 2 if mul1 is True else 0
     bits = getattr(layer, "K", None)
+    dot_only = os.environ.get('EXL3_SMALLM_WMMA', '0') == '0'
     bit_support = bits in (2, 3, 4) or (
         bits in (5, 6) and mul1 is True and rows in (2, 3, 5)
         and getattr(layer, '_quantlab_smallm_highbit', False)
-        and os.environ.get('EXL3_SMALLM_WMMA', '0') == '0')
+        and dot_only) or (
+        bits == 8 and mul1 is True and rows in (2, 3, 4, 5, 6, 7, 8, 9)
+        and getattr(layer, '_quantlab_smallm_k8', False)
+        and dot_only)
     return (bit_support
             and getattr(layer, "mcg", True) is False
             and (mul1 is True or mul1 is False)
@@ -29,8 +33,11 @@ def smallm_supported(layer, rows=None):
 
 
 def _packed_format_supported(layer):
-    return (getattr(layer, 'K', None) in (2, 3, 4, 5, 6)
-            and (layer.K <= 4 or getattr(layer, 'mul1', None) is True)
+    bits = getattr(layer, 'K', None)
+    bit_ok = bits in (2, 3, 4, 5, 6) or (
+        bits == 8 and getattr(layer, '_quantlab_smallm_k8', False))
+    return (bit_ok
+            and (bits <= 4 or getattr(layer, 'mul1', None) is True)
             and getattr(layer, 'mcg', True) is False
             and type(getattr(layer, 'mul1', None)) is bool
             and (2 if layer.mul1 else 0) in getattr(layer, '_quantlab_smallm_codebooks', (0,))
@@ -57,7 +64,7 @@ def packed_prefill_supported(layer, rows, out_dtype=None):
 
 def install(config, *, native_smallm=False, native_smallm_max_rows=3, native_attention=False,
             native_smallm_codebooks=(0,), native_smallm_highbit=False, native_packed_mid=False,
-            native_packed_prefill=False):
+            native_packed_prefill=False, native_smallm_k8=False):
     """Select supported packed paths with reconstruction/rowwise fallbacks.
 
     The caller must verify the native binary hash before enabling capabilities.
@@ -65,7 +72,8 @@ def install(config, *, native_smallm=False, native_smallm_max_rows=3, native_att
     """
     if native_smallm_max_rows not in (3, 5, 9):
         raise ValueError('Native small-M maximum must be 3, 5 or 9, matching the verified binary')
-    if any(type(value) is not bool for value in (native_smallm_highbit, native_packed_mid, native_packed_prefill)):
+    if any(type(value) is not bool for value in (
+            native_smallm_highbit, native_packed_mid, native_packed_prefill, native_smallm_k8)):
         raise ValueError('Native packed capabilities must be booleans')
     if (native_packed_mid or native_packed_prefill) and not native_smallm:
         raise ValueError('Packed projections require native small-M support')
@@ -87,6 +95,7 @@ def install(config, *, native_smallm=False, native_smallm_max_rows=3, native_att
     # refreshed on every install, including after the wrapper already exists.
     LinearEXL3._quantlab_smallm_codebooks = codebooks
     LinearEXL3._quantlab_smallm_highbit = native_smallm_highbit
+    LinearEXL3._quantlab_smallm_k8 = native_smallm_k8
     LinearEXL3._quantlab_packed_mid = native_packed_mid
     LinearEXL3._quantlab_packed_prefill = native_packed_prefill
 

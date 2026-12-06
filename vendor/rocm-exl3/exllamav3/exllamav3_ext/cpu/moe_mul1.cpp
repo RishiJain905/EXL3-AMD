@@ -21,8 +21,11 @@
 #include <vector>
 
 #ifdef __linux__
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #else
 // min/max macro suppression is handled globally (-DNOMINMAX in setup.py): this TU uses
 // std::min/max/clamp throughout
@@ -1323,9 +1326,16 @@ inline std::vector<int> physical_core_order()
     std::vector<int> order;
     std::map<std::pair<int, int>, int> seen;
     std::vector<int> smt_siblings;
-    const int ncpu = static_cast<int>(std::thread::hardware_concurrency());
-    for (int cpu = 0; cpu < ncpu; ++cpu)
+    cpu_set_t avail;
+    CPU_ZERO(&avail);
+    const bool has_aff = (sched_getaffinity(0, sizeof(avail), &avail) == 0);
+    const int ncpu = has_aff
+        ? std::max(static_cast<int>(std::thread::hardware_concurrency()), static_cast<int>(CPU_SETSIZE))
+        : static_cast<int>(std::thread::hardware_concurrency());
+    const int limit = has_aff ? std::min(ncpu, static_cast<int>(CPU_SETSIZE)) : ncpu;
+    for (int cpu = 0; cpu < limit; ++cpu)
     {
+        if (has_aff && !CPU_ISSET(cpu, &avail)) continue;
         auto read_int = [&](const char* file) -> int {
             std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/" + file);
             int v = -1;
@@ -1392,13 +1402,17 @@ inline bool pin_threads_enabled()
 struct Pool
 {
     int spawned = 0;
-    std::atomic<uint64_t> gen{0};
+    std::atomic<uint32_t> gen{0};
+    std::atomic<int> waiters{0};
     std::atomic<uint64_t> done{0};
     std::atomic<PoolFn> fn{nullptr};
     void* ctx = nullptr;
     int num_workers = 1;
     std::atomic<int> run_nw{1};   // participant count for the CURRENT dispatch (see run)
     std::vector<int> core_order;
+
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+                  "Pool::gen must be 32-bit for Linux futex / Windows WaitOnAddress");
 
     void pin_self(int idx)
     {
@@ -1420,22 +1434,30 @@ struct Pool
     void worker_loop(int idx)
     {
         pin_self(idx);
-        uint64_t seen = 0;
+        uint32_t seen = 0;
         int idle = 0;
         while (true) {
-            const uint64_t g = gen.load(std::memory_order_acquire);
+            const uint32_t g = gen.load(std::memory_order_acquire);
             if (g == seen)
             {
-                // Matches the outer job-ring poll's threshold (moe_handoff.cu)
-                if (++idle < 65536) { cpu_pause(); continue; }
+                // Spin through short inter-phase and inter-layer gaps (~1.7 ms on Zen 4) so
+                // hot dispatches pay zero syscalls; park via futex / WaitOnAddress once idle
+                // so wakeup latency is ~2 us instead of sleeping out Linux timer slack.
+                if (++idle < 131072) { cpu_pause(); continue; }
 #ifdef __linux__
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                waiters.fetch_add(1, std::memory_order_seq_cst);
+                if (gen.load(std::memory_order_seq_cst) == seen)
+                {
+                    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen),
+                            FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+                }
+                waiters.fetch_sub(1, std::memory_order_relaxed);
 #else
                 // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
                 // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-                // oversleeping the next phase dispatc
-                uint64_t cmp = seen;
-                WaitOnAddress(&gen, &cmp, sizeof(uint64_t), INFINITE);
+                // oversleeping the next phase dispatch
+                uint32_t cmp = seen;
+                WaitOnAddress(&gen, &cmp, sizeof(uint32_t), INFINITE);
 #endif
                 continue;
             }
@@ -1482,8 +1504,14 @@ struct Pool
         fn.store(f, std::memory_order_relaxed);
         run_nw.store(n, std::memory_order_release);
         const uint64_t d0 = done.load(std::memory_order_acquire);
-        gen.fetch_add(1, std::memory_order_release);
-#ifndef __linux__
+        gen.fetch_add(1, std::memory_order_seq_cst);
+#ifdef __linux__
+        if (waiters.load(std::memory_order_seq_cst) > 0)
+        {
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen),
+                    FUTEX_WAKE_PRIVATE, std::numeric_limits<int>::max(), nullptr, nullptr, 0);
+        }
+#else
         WakeByAddressAll(&gen);
 #endif
         f(c, 0, n);
@@ -1567,6 +1595,120 @@ void transform_out_avx2(const MoeCpuMatrix& mat, float* tout, int m)
                 _mm256_storeu_ps(v + i, x);
             }
         }
+}
+
+M1_TARGET_AVX2
+inline __m256 exp_avx2(__m256 x)
+{
+    // Cody-Waite range reduction + degree-6 polynomial on [-ln(2)/2, ln(2)/2] (< 2e-7 rel err).
+    // Clamping to [-87, 88] avoids exponent overflow/subnormals while keeping sigmoid accurate
+    // across the full float32 range.
+    x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(88.0f)), _mm256_set1_ps(-87.0f));
+    const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 k = _mm256_round_ps(
+        _mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(k, ln2_hi, x);
+    r = _mm256_fnmadd_ps(k, ln2_lo, r);
+
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 y = _mm256_fmadd_ps(_mm256_set1_ps(1.3888889e-3f), r, _mm256_set1_ps(8.3333338e-3f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1666668e-2f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666667e-1f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(0.5f));
+    y = _mm256_fmadd_ps(y, r, one);
+    y = _mm256_fmadd_ps(y, r, one);
+
+    const __m256i ki = _mm256_cvtps_epi32(k);
+    const __m256 pow2k = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(y, pow2k);
+}
+
+M1_TARGET_AVX2
+inline __m256 tanh_avx2(__m256 x)
+{
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 sgn = _mm256_and_ps(x, sign_mask);
+    const __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    const __m256 one = _mm256_set1_ps(1.0f);
+
+    // For |x| >= 0.125: (1 - exp(-2|x|)) / (1 + exp(-2|x|)); naturally saturates to 1.0.
+    const __m256 e = exp_avx2(_mm256_mul_ps(_mm256_set1_ps(-2.0f), ax));
+    const __m256 big = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+
+    // For |x| < 0.125: x * (1 - x^2/3 + 2x^4/15), avoids cancellation near 0 (< 3e-8 err).
+    const __m256 x2 = _mm256_mul_ps(ax, ax);
+    const __m256 small = _mm256_mul_ps(
+        ax,
+        _mm256_fmadd_ps(
+            x2,
+            _mm256_fmadd_ps(x2, _mm256_set1_ps(2.0f / 15.0f), _mm256_set1_ps(-1.0f / 3.0f)),
+            one));
+
+    const __m256 use_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.125f), _CMP_LT_OQ);
+    const __m256 mag = _mm256_blendv_ps(big, small, use_small);
+    return _mm256_or_ps(mag, sgn);
+}
+
+M1_TARGET_AVX2
+void silu_mul_avx2(float* g, const float* u, size_t count, float lim)
+{
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 vlim = _mm256_set1_ps(lim);
+    const __m256 vnlim = _mm256_set1_ps(-lim);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8)
+    {
+        const __m256 gv = _mm256_loadu_ps(g + i);
+        const __m256 uv = _mm256_loadu_ps(u + i);
+        const __m256 av = _mm256_min_ps(
+            _mm256_div_ps(gv, _mm256_add_ps(one, exp_avx2(_mm256_xor_ps(gv, sign_mask)))),
+            vlim);
+        const __m256 uc = _mm256_max_ps(vnlim, _mm256_min_ps(uv, vlim));
+        _mm256_storeu_ps(g + i, _mm256_mul_ps(av, uc));
+    }
+    for (; i < count; ++i)
+    {
+        const float gv = g[i];
+        const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
+        g[i] = av * std::clamp(u[i], -lim, lim);
+    }
+}
+
+M1_TARGET_AVX2
+void swiglu_softcap_avx2(float* g, const float* u, size_t count, float gcap, float ucap)
+{
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 vgcap = _mm256_set1_ps(gcap);
+    const __m256 vucap = _mm256_set1_ps(ucap);
+    const __m256 vinv_gcap = _mm256_set1_ps(gcap > 0.0f ? (1.0f / gcap) : 0.0f);
+    const __m256 vinv_ucap = _mm256_set1_ps(ucap > 0.0f ? (1.0f / ucap) : 0.0f);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8)
+    {
+        const __m256 gv = _mm256_loadu_ps(g + i);
+        const __m256 uv = _mm256_loadu_ps(u + i);
+        const __m256 sig = _mm256_div_ps(
+            one, _mm256_add_ps(one, exp_avx2(_mm256_xor_ps(gv, sign_mask))));
+        const __m256 gc = gcap > 0.0f
+            ? _mm256_mul_ps(vgcap, tanh_avx2(_mm256_mul_ps(gv, vinv_gcap))) : gv;
+        const __m256 uc = ucap > 0.0f
+            ? _mm256_mul_ps(vucap, tanh_avx2(_mm256_mul_ps(uv, vinv_ucap))) : uv;
+        _mm256_storeu_ps(g + i, _mm256_mul_ps(_mm256_mul_ps(gc, sig), uc));
+    }
+    for (; i < count; ++i)
+    {
+        const float gv = g[i];
+        const float uv = u[i];
+        const float sig = 1.0f / (1.0f + std::exp(-gv));
+        const float gc = gcap > 0.0f ? (gcap * std::tanh(gv / gcap)) : gv;
+        const float uc = ucap > 0.0f ? (ucap * std::tanh(uv / ucap)) : uv;
+        g[i] = gc * sig * uc;
+    }
 }
 
 void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
@@ -1701,10 +1843,14 @@ void forward_phase(void* vctx, int worker, int num_workers)
                     ? L.act_limit : std::numeric_limits<float>::infinity();
                 switch (L.activation) {
                     case 0:
-                        for (size_t i = 0; i < count; ++i) {
-                            const float gv = g[i];
-                            const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
-                            g[i] = av * std::clamp(u[i], -lim, lim);
+                        if (g_isa != Isa::Scalar) {
+                            silu_mul_avx2(g, u, count, lim);
+                        } else {
+                            for (size_t i = 0; i < count; ++i) {
+                                const float gv = g[i];
+                                const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
+                                g[i] = av * std::clamp(u[i], -lim, lim);
+                            }
                         }
                         break;
                     case 1:
@@ -1723,6 +1869,24 @@ void forward_phase(void* vctx, int worker, int num_workers)
                             const float gv = std::min(g[i], lim);
                             const float uv = std::clamp(u[i], -lim, lim);
                             g[i] = (uv + 1.0f) * gv / (1.0f + std::exp(-1.702f * gv));
+                        }
+                        break;
+                    }
+                    case 4: {
+                        // Inkling2 softcapped swiglu: gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * tanh(u / up_cap)
+                        const float gcap = L.act_limit;
+                        const float ucap = L.act_up_limit;
+                        if (g_isa != Isa::Scalar) {
+                            swiglu_softcap_avx2(g, u, count, gcap, ucap);
+                        } else {
+                            for (size_t i = 0; i < count; ++i) {
+                                const float gv = g[i];
+                                const float uv = u[i];
+                                const float sig = 1.0f / (1.0f + std::exp(-gv));
+                                const float gc = gcap > 0.0f ? (gcap * std::tanh(gv / gcap)) : gv;
+                                const float uc = ucap > 0.0f ? (ucap * std::tanh(uv / ucap)) : uv;
+                                g[i] = gc * sig * uc;
+                            }
                         }
                         break;
                     }
@@ -1931,7 +2095,8 @@ int64_t exl3_moe_cpu_make_layer
     const std::vector<at::Tensor>& down_bias,
     int64_t activation,
     double act_limit,
-    int64_t swizzled
+    int64_t swizzled,
+    double act_up_limit
 )
 {
     auto* layer = new MoeCpuLayer;
@@ -1939,13 +2104,14 @@ int64_t exl3_moe_cpu_make_layer
     const size_t E = up_trellis.size();
     const bool gated = !gate_trellis.empty();
     TORCH_CHECK(down_trellis.size() == E && (!gated || gate_trellis.size() == E), "expert count mismatch");
-    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3) : activation == 2, "gated experts take silu/gelu/swiglu_oai, gateless take relu2");
+    TORCH_CHECK(gated ? (activation == 0 || activation == 1 || activation == 3 || activation == 4) : activation == 2, "gated experts take silu/gelu/swiglu_oai/swiglu_softcap, gateless take relu2");
     TORCH_CHECK(gate_bias.empty() || gate_bias.size() == E, "gate bias count mismatch");
     TORCH_CHECK(up_bias.empty() || up_bias.size() == E, "up bias count mismatch");
     TORCH_CHECK(down_bias.empty() || down_bias.size() == E, "down bias count mismatch");
     layer->num_experts = static_cast<int>(E);
     layer->activation = static_cast<int>(activation);
     layer->act_limit = static_cast<float>(act_limit);
+    layer->act_up_limit = static_cast<float>(act_up_limit);
     for (size_t e = 0; e < E; ++e) {
         if (gated) {
             layer->gates.push_back(make_matrix(gate_trellis[e], gate_suh[e], gate_svh[e],

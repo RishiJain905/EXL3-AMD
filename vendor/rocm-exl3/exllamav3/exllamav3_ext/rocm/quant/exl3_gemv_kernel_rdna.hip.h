@@ -65,8 +65,9 @@
 #define EXL3_GEMV_SH_STRIDE 18
 #define EXL3_GEMV_SH_QUANT_U16 (16 * 8)
 
-static inline size_t exl3_gemv_smem_bytes(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes(int warps_per_block, bool lds_core = true)
 {
+    if (!lds_core) return 0;
     return (size_t) warps_per_block *
            (16 * EXL3_GEMV_SH_STRIDE * sizeof(half) +
             EXL3_GEMV_SH_QUANT_U16 * sizeof(uint16_t));
@@ -111,7 +112,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile
         // =====================================================================
         // Step 1: Load quantized B tile
         // =====================================================================
-        const uint16_t* gl_b = B + (k_tile * n_tiles + tile_n) * tile_elements;
+        const uint16_t* gl_b = B + ((size_t) k_tile * n_tiles + tile_n) * tile_elements;
 
         #pragma unroll
         for (int i = lane; i < tile_elements; i += 32)
@@ -287,11 +288,11 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
 
     // Overlap adjacent tiles without changing the fdot2 accumulation order.
     // Low-bit formats keep a rolled loop: extra live fragments slowed K2.
-    #pragma clang loop unroll_count(bits >= 4 && bits <= 6 ? 2 : 1)
+    #pragma clang loop unroll_count(((bits >= 3 && bits <= 6) || bits == 8) ? 2 : 1)
     for (int k_tile = kb_begin; k_tile < kb_end; k_tile++)
     {
         const uint32_t* b_ptr = (const uint32_t*)
-            (B + (k_tile * n_tiles + tile_n) * tile_elements);
+            (B + ((size_t) k_tile * n_tiles + tile_n) * tile_elements);
 
         FragB frag0, frag1;
         dq_dispatch<bits, cb>(b_ptr, lane << 3, frag0, frag1);
@@ -324,9 +325,8 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
 // Defined in exl3_gemv_rdna.hip; EXL3_GEMV_LDS=1 pins the LDS core in every
 // GEMV form (the A/B and kill switch for the barrier-free core). Re-read per
 // call. Kernels take the result as their trailing lds_core argument -- runtime
-// rather than a template split so the instantiation count stays put; the LDS
-// high-water mark is unchanged (smem is passed identically in both modes) and
-// LDS was never the occupancy limiter for these kernels.
+// rather than a template split so the instantiation count stays put; dynamic
+// LDS is sized to 0 (non-splitk) or WARPS*16 floats (split-K) when !lds_core.
 bool exl3_gemv_lds_core();
 
 // =============================================================================
@@ -356,27 +356,34 @@ void exl3_gemv_dot_kernel
 
     if (tile_n >= n_tiles) return;
 
-    // Dynamic shared memory -- layout mirrors exl3_gemv_smem_bytes() above
+    // Dynamic shared memory -- layout mirrors exl3_gemv_smem_bytes() above;
+    // host allocates 0 bytes when !lds_core so shared_mem is only touched if lds_core.
     extern __shared__ char shared_mem[];
 
-    constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+    float accum;
+    if (lds_core)
+    {
+        constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
 
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
 
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+        half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
 
-    float accum = lds_core
-        ? exl3_gemv_dot_tile<bits, cb>
-          (
-              A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant,
-              0, size_k / 16
-          )
-        : exl3_gemv_dot_tile_direct<bits, cb>
-          (
-              A, B, n_tiles, tile_n, lane, 0, size_k / 16
-          );
+        accum = exl3_gemv_dot_tile<bits, cb>
+        (
+            A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant,
+            0, size_k / 16
+        );
+    }
+    else
+    {
+        accum = exl3_gemv_dot_tile_direct<bits, cb>
+        (
+            A, B, n_tiles, tile_n, lane, 0, size_k / 16
+        );
+    }
 
     // =========================================================================
     // Step 4: Write output
@@ -413,9 +420,9 @@ void exl3_gemv_dot_kernel
 // reduction has a __syncthreads); the return value is the full dot product,
 // meaningful for warp 0 lanes 0-15 only.
 
-static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
+static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block, bool lds_core = true)
 {
-    return exl3_gemv_smem_bytes(warps_per_block) +
+    return exl3_gemv_smem_bytes(warps_per_block, lds_core) +
            (size_t) warps_per_block * 16 * sizeof(float);
 }
 
@@ -506,9 +513,11 @@ void exl3_gemv_dot_kernel_splitk
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
     half* sh_b_dq = (half*) shared_mem;
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    float* sh_red = lds_core
+        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
+        : (float*) shared_mem;
+    half* my_sh_b = lds_core ? (sh_b_dq + warp_id * 16 * SH_STRIDE) : nullptr;
+    uint16_t* my_sh_b_quant = lds_core ? (sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16) : nullptr;
 
     float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
     (

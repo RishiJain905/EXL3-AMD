@@ -64,10 +64,25 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
     narrow_gemm = narrow_gemm_abi == 1
     codebooks = [0]
     highbit_abi = None
+    smallm_k8_abi = None
     packed_mid_abi = None
     head_repacked_abi = None
     additional = dict(packed_prefill=packed_prefill, mlp_pair=mlp_pair)
     additional_abis = {name + '_abi': None for name in additional}
+    inkling2_abi_symbols = (
+        'grouped_moe_abi',
+        'inkling2_msg_gate_fast_abi',
+        'inkling2_macro_fusions_abi',
+        'inkling2_dspark_ops_abi',
+        'grouped_moe_v3_abi',
+        'grouped_moe_decode_v4_abi',
+        'turbo4_kv_abi',
+        'inkling2_qkv_v3_abi',
+        'inkling2_attn_wmma_abi',
+        'inkling2_decode_runner_abi',
+        'inkling2_dspark_v3_abi',
+    )
+    inkling2_abis = {name: None for name in inkling2_abi_symbols}
     if native_smallm:
         library = ctypes.CDLL(str(binary))
         try:
@@ -90,6 +105,16 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
             highbit_abi = capability()
             if highbit_abi != 1:
                 raise ValueError('Unsupported native small-M high-bit ABI')
+        try:
+            capability = library.quantlab_exl3_smallm_k8_abi
+        except AttributeError:
+            pass
+        else:
+            capability.argtypes = []
+            capability.restype = ctypes.c_int
+            smallm_k8_abi = capability()
+            if smallm_k8_abi != 1:
+                raise ValueError('Unsupported native small-M K8 ABI')
         if packed_mid is not False or mlp_warps is not None:
             try:
                 capability = library.quantlab_exl3_packed_mid_abi
@@ -128,6 +153,18 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
             if mask not in (1, 5):
                 raise ValueError('Unsupported native small-M codebook capability')
             codebooks = [cb for cb in (0, 2) if mask & (1 << cb)]
+        for name in inkling2_abi_symbols:
+            try:
+                capability = getattr(library, 'quantlab_exl3_' + name)
+            except AttributeError:
+                pass
+            else:
+                capability.argtypes = []
+                capability.restype = ctypes.c_int
+                version = capability()
+                if version != 1:
+                    raise ValueError('Unsupported ' + name)
+                inkling2_abis[name] = version
     if packed_mid is None:
         packed_mid = packed_mid_abi == 1
     for name, requested in additional.items():
@@ -151,11 +188,12 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
     return dict(smallm_kernel=smallm_kernel, head_warps=head_warps, optimization_abi=abi,
                 prefill_gemm=prefill_gemm, prefill_gemm_abi=hgemm_abi,
                 smallm_codebooks=codebooks, smallm_highbit_abi=highbit_abi,
+                smallm_k8=smallm_k8_abi == 1, smallm_k8_abi=smallm_k8_abi,
                 packed_mid=packed_mid, packed_mid_abi=packed_mid_abi, mlp_warps=mlp_warps,
                 head_repacked=head_repacked_abi == 3 and smallm_kernel == 'dot' and head_warps is None,
                 head_repacked_abi=head_repacked_abi,
                 narrow_gemm=narrow_gemm, narrow_gemm_abi=narrow_gemm_abi,
-                **additional, **additional_abis)
+                **additional, **additional_abis, **inkling2_abis)
 
 
 def install_optimizations(model, draft, *, gpu_embedding=False, batch_greedy=False,

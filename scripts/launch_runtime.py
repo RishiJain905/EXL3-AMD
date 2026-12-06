@@ -108,6 +108,9 @@ def runtime_environment(runtime):
                # Persist Triton autotune winners (FLA GDN, paged attention) so
                # later processes skip re-benchmarking. See docs/COLD-START.md.
                TRITON_CACHE_AUTOTUNING='1')
+    # Reduce HIP caching-allocator fragmentation (~470 MiB saved at 256K ctx on
+    # 16 GiB RDNA3) while preserving explicit caller overrides.
+    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
     env['PATH'] = str(Path(runtime['python']).parent) + ':' + sdk + '/bin:' + sdk + '/llvm/bin:' + env.get('PATH','')
     env.pop('PYTHONPATH', None)
     if runtime.get('server_deps'):
@@ -244,8 +247,8 @@ def parser():
     p.add_argument('-c', '--ctx-size', '--context', dest='context', type=int, default=4096)
     p.add_argument('--mtp', '--spec-draft-n-max', dest='mtp', type=int, choices=range(0, 9), default=None,
                    help='Draft tokens per verification; 0 disables MTP')
-    p.add_argument('--spec-type', choices=('none','draft-mtp'), default=None,
-                   help='Integrated MTP drafting; no separate draft model required')
+    p.add_argument('--spec-type', choices=('none','draft-mtp','draft-dspark'), default=None,
+                   help='Integrated MTP or DSpark drafting; no separate draft model required')
     p.add_argument('--mtp-dtype', choices=('fp16','bf16'), default='fp16',
                    help='Dense MTP projections: BF16 preserves original weights; requires off decode fusions')
     p.add_argument('--verify-attention', choices=('default','rowwise'), default='default',
@@ -314,6 +317,8 @@ def parser():
     p.add_argument('-ncmoe', '--n-cpu-moe', dest='n_cpu_moe', type=int, default=0,
                    help='Keep routed experts of the first N MoE layers on CPU')
     p.add_argument('-cmoe', '--cpu-moe', nargs='?', const='all', choices=('off', 'all'), default='off', help='Offload every MoE layer to CPU')
+    p.add_argument('--moe-cpu-split', dest='moe_cpu_split', type=int, default=0,
+                   help='Offload tail K routed experts per MoE layer to CPU (overlapped with GPU experts)')
     p.add_argument('--moe-cpu-threads', type=int, default=None, help='CPU MoE worker threads, 1-256')
     p.add_argument('--output', type=Path, help='New private run directory; never overwritten')
     p.add_argument('--telemetry-gpu', type=str, default=None,
@@ -364,10 +369,10 @@ def main():
         p.error('--context-speed-task canonical requires context-speed mode')
     if args.spec_type == 'none' and args.mtp:
         p.error('--spec-type none conflicts with a positive draft count')
-    if args.spec_type == 'draft-mtp' and args.mtp == 0:
-        p.error('--spec-type draft-mtp conflicts with zero draft tokens')
+    if args.spec_type in ('draft-mtp', 'draft-dspark') and args.mtp == 0:
+        p.error(f'--spec-type {args.spec_type} conflicts with zero draft tokens')
     if args.mtp is None:
-        args.mtp = 2 if args.spec_type == 'draft-mtp' else 0
+        args.mtp = 3 if args.spec_type == 'draft-dspark' else (2 if args.spec_type == 'draft-mtp' else 0)
     if args.mtp_dtype == 'bf16' and (not args.mtp or args.decode_fusions != 'off'
             or args.native_attention or args.draft_step_graph or args.cache_mtp != 'off'):
         p.error('BF16 MTP requires MTP, off decode fusions, and no native attention/draft graph/projection cache')
@@ -465,8 +470,12 @@ def main():
         p.error('--prefill-chunk must be a multiple of 256 in [256,8192]')
     if args.n_cpu_moe < 0 or args.n_cpu_moe > 1024:
         p.error('--n-cpu-moe must be in [0,1024]')
+    if args.moe_cpu_split < 0 or args.moe_cpu_split > 1024:
+        p.error('--moe-cpu-split must be in [0,1024]')
     if args.cpu_moe == 'all' and args.n_cpu_moe:
         p.error('--cpu-moe all conflicts with --n-cpu-moe')
+    if args.moe_cpu_split and (args.n_cpu_moe or args.cpu_moe == 'all'):
+        p.error('--moe-cpu-split conflicts with --n-cpu-moe / --cpu-moe')
     if args.moe_cpu_threads is not None and not 1 <= args.moe_cpu_threads <= 256:
         p.error('--moe-cpu-threads must be in [1,256]')
     if args.chat_template_file is not None:
@@ -540,6 +549,7 @@ def main():
         argv += ['--image', linux_path(path.resolve())]
     if args.n_cpu_moe: argv += ['--n-cpu-moe', str(args.n_cpu_moe)]
     if args.cpu_moe != 'off': argv += ['--cpu-moe', args.cpu_moe]
+    if args.moe_cpu_split: argv += ['--moe-cpu-split', str(args.moe_cpu_split)]
     if args.moe_cpu_threads is not None: argv += ['--moe-cpu-threads', str(args.moe_cpu_threads)]
     if args.mode == 'serve':
         argv += ['--host', args.host, '--port', str(args.port), '--request-timeout', str(args.request_timeout)]

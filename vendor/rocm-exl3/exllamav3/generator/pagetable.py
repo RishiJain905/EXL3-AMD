@@ -1009,9 +1009,19 @@ class PageTable:
 
         if self.generator.model.loaded_tp:
             self.generator.model.tp_rotate_cache_pages(id(self.cache), all_rotations_cpu)
+            if (
+                self.generator.draft_cache is not None
+                and self.generator.draft_model is not None
+                and getattr(self.generator.draft_model, "loaded_tp", False)
+            ):
+                self.generator.draft_model.tp_rotate_cache_pages(id(self.generator.draft_cache), all_rotations_cpu)
         else:
-            cache_tensors = self.cache.get_all_tensors()
+            cache_tensors = list(self.cache.get_all_tensors())
+            if self.generator.draft_cache is not None:
+                cache_tensors.extend(self.generator.draft_cache.get_all_tensors())
             for cache in cache_tensors:
+                if cache is None:
+                    continue
                 buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                 all_rotations = get_all_rotations(cache.device)
                 ext.cache_rotate(cache, all_rotations, buffer)

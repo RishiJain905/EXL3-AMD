@@ -235,6 +235,26 @@ class NativeOptionsTests(unittest.TestCase):
         with patch('ctypes.CDLL', return_value=object()):
             self.assertIsNone(configure_native('old.so', native_smallm=True)['smallm_highbit_abi'])
 
+    def test_smallm_k8_capability_auto_detects_abi1_and_fails_closed(self):
+        def version_ok(): return 1
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_smallm_k8_abi=version_ok)):
+            result = configure_native('new.so', native_smallm=True)
+            self.assertIs(result['smallm_k8'], True)
+            self.assertEqual(result['smallm_k8_abi'], 1)
+        with patch('ctypes.CDLL', return_value=object()):
+            result = configure_native('old.so', native_smallm=True)
+            self.assertIs(result['smallm_k8'], False)
+            self.assertIsNone(result['smallm_k8_abi'])
+        with patch('ctypes.CDLL') as library:
+            result = configure_native('unused', native_smallm=False)
+            self.assertIs(result['smallm_k8'], False)
+            self.assertIsNone(result['smallm_k8_abi'])
+            library.assert_not_called()
+        def version_bad(): return 2
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_smallm_k8_abi=version_bad)):
+            with self.assertRaisesRegex(ValueError, 'K8 ABI'):
+                configure_native('unknown.so', native_smallm=True)
+
     def test_defaults_do_not_require_new_binary(self):
         with patch('ctypes.CDLL') as library, patch.dict('os.environ',{},clear=True):
             result = configure_native('unused')
@@ -258,6 +278,45 @@ class NativeOptionsTests(unittest.TestCase):
             for kwargs in ({'smallm_kernel':'unknown'},{'head_warps':3}):
                 with self.assertRaises(ValueError):configure_native('unused',**kwargs)
             library.assert_not_called()
+
+    def test_inkling2_opt_v2_and_v3_abi_probes(self):
+        v2_keys = (
+            'grouped_moe_abi',
+            'inkling2_msg_gate_fast_abi',
+            'inkling2_macro_fusions_abi',
+            'inkling2_dspark_ops_abi',
+        )
+        v3_keys = (
+            'grouped_moe_v3_abi',
+            'grouped_moe_decode_v4_abi',
+            'turbo4_kv_abi',
+            'inkling2_qkv_v3_abi',
+            'inkling2_attn_wmma_abi',
+            'inkling2_decode_runner_abi',
+            'inkling2_dspark_v3_abi',
+        )
+        all_keys = v2_keys + v3_keys
+        v3_lib = SimpleNamespace(**{'quantlab_exl3_' + k: (lambda: 1) for k in all_keys})
+        with patch('ctypes.CDLL', return_value=v3_lib), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v3.so', native_smallm=True)
+            for k in all_keys:
+                self.assertEqual(result[k], 1)
+        v2_lib = SimpleNamespace(**{'quantlab_exl3_' + k: (lambda: 1) for k in v2_keys})
+        with patch('ctypes.CDLL', return_value=v2_lib), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v2.so', native_smallm=True)
+            for k in v2_keys:
+                self.assertEqual(result[k], 1)
+            for k in v3_keys:
+                self.assertIsNone(result[k])
+        with patch('ctypes.CDLL', return_value=object()), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v1.so', native_smallm=True)
+            for k in all_keys:
+                self.assertIsNone(result[k])
+        for bad_key in ('grouped_moe_abi', 'inkling2_decode_runner_abi', 'turbo4_kv_abi'):
+            bad_lib = SimpleNamespace(**{'quantlab_exl3_' + bad_key: lambda: 2})
+            with patch('ctypes.CDLL', return_value=bad_lib):
+                with self.assertRaisesRegex(ValueError, bad_key):
+                    configure_native('bad.so', native_smallm=True)
 
 
 class EligibilityTests(unittest.TestCase):

@@ -35,6 +35,7 @@ struct ExpandedCandidate
     int num_sms;
     int concurrency;
     int tag;
+    size_t smem;
     float latency;
     std::vector<float> samples;
 };
@@ -231,7 +232,8 @@ bool launch_from_disk_cache
             record.block_dim,
             record.num_sms,
             record.concurrency,
-            record.tag
+            record.tag,
+            candidate.smem
         };
         #ifdef CACHEDEBUG
         printf
@@ -292,16 +294,41 @@ void store_disk_cache(uint64_t hash, const CoopAutotuneLaunch& launch_config)
     #endif
 }
 
-void set_kernel_attr_once(void* kernel, size_t smem)
+size_t set_kernel_attr_once(void* kernel, size_t smem)
 {
     int device;
     cuda_check(cudaGetDevice(&device));
 
+    #ifdef __HIP_PLATFORM_AMD__
+    hipFuncAttributes fattr {};
+    if (hipFuncGetAttributes(&fattr, kernel) == hipSuccess)
+    {
+        int max_optin = 0;
+        if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess && max_optin > 0)
+        {
+            size_t avail = (size_t) max_optin > fattr.sharedSizeBytes ? (size_t) max_optin - fattr.sharedSizeBytes : 0;
+            if (smem > avail) smem = avail;
+        }
+    }
+    #else
+    cudaFuncAttributes fattr {};
+    if (cudaFuncGetAttributes(&fattr, kernel) == cudaSuccess)
+    {
+        int max_optin = 0;
+        if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess && max_optin > 0)
+        {
+            size_t avail = (size_t) max_optin > fattr.sharedSizeBytes ? (size_t) max_optin - fattr.sharedSizeBytes : 0;
+            if (smem > avail) smem = avail;
+        }
+    }
+    #endif
+
     auto key = std::make_tuple(device, kernel, smem);
-    if (attr_set.find(key) != attr_set.end()) return;
+    if (attr_set.find(key) != attr_set.end()) return smem;
 
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
     attr_set.insert(key);
+    return smem;
 }
 
 // Candidates in one autotune session share the same input tensors, so back-to-back timed launches
@@ -389,6 +416,7 @@ void measure_candidate_sample
     const ThrashBuffer& thrash_buf
 )
 {
+    size_t cand_smem = set_kernel_attr_once(candidate.kernel, candidate.smem ? candidate.smem : smem);
     thrash_l2(thrash_buf, stream);
     cuda_check(cudaEventRecord(start, stream));
     for (int i = 0; i < repeats; ++i)
@@ -399,7 +427,7 @@ void measure_candidate_sample
             dim3(candidate.num_sms, 1, candidate.concurrency),
             candidate.block_dim,
             kernel_args,
-            smem,
+            cand_smem,
             stream
         ));
     }
@@ -448,7 +476,7 @@ void measure_stage
     {
         candidate.samples.clear();
         candidate.samples.reserve(rounds);
-        set_kernel_attr_once(candidate.kernel, smem);
+        size_t cand_smem = set_kernel_attr_once(candidate.kernel, candidate.smem ? candidate.smem : smem);
 
         // One untimed launch avoids first-use effects from contaminating the first measured round.
         cuda_check(cudaLaunchCooperativeKernel
@@ -457,7 +485,7 @@ void measure_stage
             dim3(candidate.num_sms, 1, candidate.concurrency),
             candidate.block_dim,
             kernel_args,
-            smem,
+            cand_smem,
             stream
         ));
     }
@@ -514,22 +542,23 @@ CoopAutotuneLaunch tune
         int max_concurrency = MAX(base.max_concurrency, 1);
         int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
 
+        size_t base_smem = base.smem ? base.smem : smem;
         if (max_concurrency > 1 || base.max_num_sms == 1)
         {
             int concurrency = MAX(MIN(total_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, 1, concurrency, base.tag, 0.0f, {} });
+            candidates.push_back({ base.kernel, base.block_dim, 1, concurrency, base.tag, base_smem, 0.0f, {} });
         }
 
         for (int num_sms = min_num_sms; num_sms <= base.max_num_sms * 85 / 100; num_sms += 2)
         {
             int concurrency = MAX(MIN(total_sms / num_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, 0.0f, {} });
+            candidates.push_back({ base.kernel, base.block_dim, num_sms, concurrency, base.tag, base_smem, 0.0f, {} });
         }
 
         if (base.max_num_sms > 1)
         {
             int concurrency = MAX(MIN(total_sms / base.max_num_sms, max_concurrency), 1);
-            candidates.push_back({ base.kernel, base.block_dim, base.max_num_sms, concurrency, base.tag, 0.0f, {} });
+            candidates.push_back({ base.kernel, base.block_dim, base.max_num_sms, concurrency, base.tag, base_smem, 0.0f, {} });
         }
     }
     TORCH_CHECK(!candidates.empty(), "CoopKernelAutotuner: no candidates");
@@ -569,7 +598,7 @@ CoopAutotuneLaunch tune
     cuda_check(cudaEventDestroy(end));
 
     const ExpandedCandidate& best = candidates[0];
-    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag };
+    return { best.kernel, best.block_dim, best.num_sms, best.concurrency, best.tag, best.smem };
 }
 
 }  // namespace
@@ -592,14 +621,14 @@ bool CoopKernelAutotuner::launch_locked
         launch_config = lookup->second;
     }
 
-    set_kernel_attr_once(launch_config.kernel, smem);
+    size_t eff_smem = set_kernel_attr_once(launch_config.kernel, launch_config.smem ? launch_config.smem : smem);
     cuda_check(cudaLaunchCooperativeKernel
     (
         launch_config.kernel,
         dim3(launch_config.num_sms, 1, launch_config.concurrency),
         launch_config.block_dim,
         kernel_args,
-        smem,
+        eff_smem,
         stream
     ));
 
@@ -626,14 +655,14 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     if (launch_from_disk_cache(salted_hash, candidates, &launch_config))
     {
         launch_cache[salted_hash] = launch_config;
-        set_kernel_attr_once(launch_config.kernel, smem);
+        size_t eff_smem = set_kernel_attr_once(launch_config.kernel, launch_config.smem ? launch_config.smem : smem);
         cuda_check(cudaLaunchCooperativeKernel
         (
             launch_config.kernel,
             dim3(launch_config.num_sms, 1, launch_config.concurrency),
             launch_config.block_dim,
             kernel_args,
-            smem,
+            eff_smem,
             stream
         ));
         return launch_config;
@@ -646,14 +675,14 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
     }
     store_disk_cache(salted_hash, launch_config);
 
-    set_kernel_attr_once(launch_config.kernel, smem);
+    size_t eff_smem = set_kernel_attr_once(launch_config.kernel, launch_config.smem ? launch_config.smem : smem);
     cuda_check(cudaLaunchCooperativeKernel
     (
         launch_config.kernel,
         dim3(launch_config.num_sms, 1, launch_config.concurrency),
         launch_config.block_dim,
         kernel_args,
-        smem,
+        eff_smem,
         stream
     ));
 

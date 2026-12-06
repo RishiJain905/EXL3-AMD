@@ -92,6 +92,15 @@ class RuntimeEnvironmentTests(unittest.TestCase):
             env = launch.runtime_environment(_runtime())
         self.assertEqual(env["TRITON_CACHE_AUTOTUNING"], "1")
 
+    def test_defaults_expandable_segments_preserving_caller_override(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        with patch.dict(os.environ, clean_env, clear=True):
+            env = launch.runtime_environment(_runtime())
+        self.assertEqual(env["PYTORCH_CUDA_ALLOC_CONF"], "expandable_segments:True")
+        with patch.dict(os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}):
+            env = launch.runtime_environment(_runtime())
+        self.assertEqual(env["PYTORCH_CUDA_ALLOC_CONF"], "max_split_size_mb:128")
+
 
 class LeaseTests(unittest.TestCase):
     def test_clean_server_stop_requires_shutdown_and_preserves_failures(self):

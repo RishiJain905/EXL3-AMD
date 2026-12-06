@@ -52,7 +52,9 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
-        bool
+        bool,
+        bool,
+        float
     >(),
     py::arg("yh2"),
     py::arg("yh"),
@@ -105,7 +107,9 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("down_bias_ptrs") = py::none(),
     py::arg("y_pad") = py::none(),
     py::arg("out_trim") = py::none(),
-    py::arg("act_relu2") = false
+    py::arg("act_relu2") = false,
+    py::arg("act_silu_softcap") = false,
+    py::arg("act_up_limit") = 0.0f
 )
 .def("run_bszN", &BC_BlockSparseMLP::run_bszN)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)

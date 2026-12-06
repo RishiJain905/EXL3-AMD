@@ -307,6 +307,40 @@ __device__ __forceinline__ void dq8_aligned_6bits(const uint32_t* ptr, int t_off
 
 
 template <int cb>
+__device__ __forceinline__ void dq8_aligned_8bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    // Each 16x16 8-bit tile is 128 uint16 = 64 uint32 words. All callers pass
+    // idx = lane*8 (lane in 0..31), so i0 = 2*lane is even in {0, 2, ..., 62},
+    // i0 + 1 never wraps, and the eight 16-bit trellis states span three words
+    // (ptr[(2*lane + 63) & 63], ptr[2*lane], ptr[2*lane + 1]) with constant
+    // byte-aligned shifts. Bit-exact against 2x dq4<8, cb> for all 32 lanes.
+    uint32_t i0 = ((uint32_t) t_offset >> 2) & 62u;
+    uint32_t i_prev = (i0 + 63u) & 63u;
+    uint32_t p_prev = ptr[i_prev];
+    uint32_t p0 = ptr[i0];
+    uint32_t p1 = ptr[i0 + 1u];
+
+    uint32_t f0, f1, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(f0, p0, p_prev, 24);
+    w0 = f0 & 0xffff;
+    w1 = p0 >> 16;
+    BFE16_IMM(w2, p0, 8);
+    w3 = p0 & 0xffff;
+
+    FSHF_IMM(f1, p1, p0, 24);
+    w4 = f1 & 0xffff;
+    w5 = p1 >> 16;
+    BFE16_IMM(w6, p1, 8);
+    w7 = p1 & 0xffff;
+
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+
+template <int cb>
 __device__ __forceinline__ void dq8_aligned_4bits_bfe64(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
 {
     int i1 = t_offset / 8;
@@ -363,7 +397,7 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 8)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        // All callers pass idx = lane*8; see dq8_aligned_8bits note.
+        dq8_aligned_8bits<cb>(ptr, idx, frag0, frag1);
     }
 }

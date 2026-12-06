@@ -58,6 +58,80 @@ def _align64(x):
     return (x + 63) & ~63
 
 
+def _detect_physical_cores():
+    """Return the number of distinct physical CPU cores available to this process.
+    Falls back to cpu_count // 2 when topology sysfs is absent (e.g. Windows)."""
+    if os.name == "posix" and os.path.isdir("/sys/devices/system/cpu"):
+        try:
+            avail = sorted(os.sched_getaffinity(0))
+        except Exception:
+            avail = list(range(os.cpu_count() or 1))
+        cores = set()
+        for cpu in avail:
+            base = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+            try:
+                with open(f"{base}/core_id", "r", encoding = "utf-8") as f:
+                    cid = int(f.read().strip())
+                try:
+                    with open(f"{base}/physical_package_id", "r", encoding = "utf-8") as f:
+                        pid = int(f.read().strip())
+                except Exception:
+                    pid = 0
+                if cid >= 0:
+                    cores.add((pid, cid))
+            except Exception:
+                pass
+        if cores:
+            return len(cores)
+        # Fallback: parse thread_siblings_list when core_id is unavailable
+        groups = set()
+        for cpu in avail:
+            try:
+                with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list",
+                          "r", encoding = "utf-8") as f:
+                    raw = f.read().strip()
+                first = int(raw.split(",")[0].split("-")[0])
+                groups.add(first)
+            except Exception:
+                pass
+        if groups:
+            return len(groups)
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def _make_futex_wake():
+    """Best-effort Linux cross-process FUTEX_WAKE helper for waking the child worker / stager
+    out of timed futex waits in ~3 us. Falls back to a no-op on non-Linux or unknown arches."""
+    if os.name != "posix":
+        return lambda addr: None
+    import ctypes
+    import platform
+    sys_futex = {"x86_64": 202, "amd64": 202, "aarch64": 98, "arm64": 98}.get(
+        platform.machine().lower()
+    )
+    if sys_futex is None:
+        return lambda addr: None
+    try:
+        libc = ctypes.CDLL(None)
+        syscall_fn = libc.syscall
+        syscall_fn.argtypes = [
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ]
+        syscall_fn.restype = ctypes.c_long
+        FUTEX_WAKE = 1
+
+        def _wake(addr):
+            syscall_fn(sys_futex, ctypes.c_void_p(addr), FUTEX_WAKE, 1, None, None, 0)
+
+        return _wake
+    except Exception:
+        return lambda addr: None
+
+
+_FUTEX_WAKE = _make_futex_wake()
+
+
 class MoeCpuTuning:
     """
     Tunable knobs for the CPU MoE offload path, collected in one place: env vars are read once
@@ -75,12 +149,24 @@ class MoeCpuTuning:
         # --- CPU worker / staging ---
         self.num_slots = int(os.environ.get("EXL3_MOE_CPU_SLOTS", 4))
         self.cap_rows = int(os.environ.get("EXL3_MOE_CPU_SLOT_ROWS", 64))
-        # Thread count fallback chain ends here; config.infer_params.moe_cpu_threads (or the
-        # draft/MTP equivalent) takes precedence per host when set (MoeCpuHost.__init__)
-        self.threads = int(os.environ.get("EXL3_MOE_CPU_THREADS", max(1, (os.cpu_count() or 2) // 2)))
+        # Physical core count and default thread count: leave 1 physical core free for the
+        # Python host thread + GPU driver/WDDM so workers neither collide on SMT siblings nor
+        # starve stream submission. Explicit EXL3_MOE_CPU_THREADS overrides.
+        self.phys_cores = _detect_physical_cores()
+        self.threads_explicit = "EXL3_MOE_CPU_THREADS" in os.environ
+        default_threads = max(1, self.phys_cores - 1)
+        self.threads = int(os.environ["EXL3_MOE_CPU_THREADS"]) if self.threads_explicit else default_threads
         self.num_wslots = min(int(os.environ.get("EXL3_MOE_CPU_WSLOTS", 2)), MOE_MAX_WSLOTS)
         self.wslot_size = int(os.environ.get("EXL3_MOE_CPU_WSLOT_MB", 32)) * 1024 * 1024
         self.stage_threads = int(os.environ.get("EXL3_MOE_CPU_STAGE_THREADS", 4))
+        # Host-driven overlapped handoff: replaces GPU-side flag wait/write kernels (which stall
+        # heavily under ROCm/WSL2 WDDM) with non-blocking GPU event sync + host-side shared-memory
+        # flag handoff. Auto-enabled on ROCm/HIP; EXL3_MOE_HOST_HANDOFF=0|1 overrides.
+        _hh = os.environ.get("EXL3_MOE_HOST_HANDOFF")
+        if _hh is None:
+            self.host_handoff = getattr(torch.version, "hip", None) is not None
+        else:
+            self.host_handoff = _hh != "0"
         # madvise(MADV_HUGEPAGE) on the expert-weight arena chunks: with defrag=madvise (the
         # common default), the kernel does SYNCHRONOUS compaction on first touch of a hinted
         # region once easily-compactable free memory runs low, which can stall loading badly
@@ -273,6 +359,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads):
                     biases(g), biases(u), biases(d),
                     spec["activation"], spec["act_limit"],
                     1 if swz else 0,
+                    *( (spec.get("act_up_limit", 0.0),) if spec["activation"] == 4 else () ),
                 )
                 layer_views.append((g, u, d))
                 # Reclaim this layer's now-discarded loader tensors immediately (rehome_all copied
@@ -376,12 +463,35 @@ class MoeCpuHost:
         self.cap_rows = TUNING.cap_rows
         # Per-component thread override: config.infer_params.moe_cpu_threads for the main model,
         # draft_moe_cpu_threads for anything else (MTP head / draft model); falls back to the
-        # tuning default (EXL3_MOE_CPU_THREADS env, else cpu_count/2)
+        # tuning default (EXL3_MOE_CPU_THREADS env, else max(1, phys_cores - 1)). When a caller
+        # requests more threads than distinct physical cores without EXL3_MOE_CPU_THREADS forcing
+        # oversubscription, cap to max(1, phys_cores - 1) so workers never collide on SMT siblings.
         comp = getattr(config.infer_params, "moe_cpu_component", "text")
         cfg_threads = getattr(config.infer_params,
             "moe_cpu_threads" if comp == "text" else "draft_moe_cpu_threads", None)
-        self.threads = cfg_threads or TUNING.threads
+        _threads_env = os.environ.get("EXL3_MOE_CPU_THREADS")
+        threads_explicit = TUNING.threads_explicit or (_threads_env is not None)
+        if cfg_threads is not None:
+            self.threads = int(cfg_threads)
+            if not threads_explicit and self.threads > TUNING.phys_cores:
+                capped = max(1, TUNING.phys_cores - 1)
+                print(f" -- CPU MoE threads capped {self.threads} -> {capped} "
+                      f"(detected {TUNING.phys_cores} physical cores; set EXL3_MOE_CPU_THREADS to override)")
+                self.threads = capped
+        elif _threads_env is not None:
+            self.threads = int(_threads_env)
+        else:
+            self.threads = TUNING.threads
         self.stage_threads = TUNING.stage_threads
+        _hh_env = os.environ.get("EXL3_MOE_HOST_HANDOFF")
+        self.host_handoff = (_hh_env != "0") if _hh_env is not None else TUNING.host_handoff
+        self._flags_mv = None
+        self._host_dev_state = {}
+        self._wslot_dma_ev = [None] * MOE_MAX_WSLOTS
+        self._wslot_dma_pending_seq = [0] * MOE_MAX_WSLOTS
+        self._stage_done_idx = []
+        self._pinned_free_idx = []
+        self._last_job_t = 0.0
         # GPU-streaming prefill: experts with at least stream_t assigned tokens are streamed to
         # the GPU (weights DMA'd through a pinned staging ring) while the tail stays on the CPU
         self.num_wslots = TUNING.num_wslots
@@ -425,7 +535,7 @@ class MoeCpuHost:
         return False
 
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None):
+                       proj_dims = None, aux = None, act_up_limit = 0.0):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -442,7 +552,7 @@ class MoeCpuHost:
         self._spawn()
         spec = dict(
             gate_keys = gate_keys, up_keys = up_keys, down_keys = down_keys,
-            activation = activation, act_limit = act_limit,
+            activation = activation, act_limit = act_limit, act_up_limit = act_up_limit,
             hi = hi, ho = ho, topk = topk,
             num_experts = len(up_keys),
             proj_dims = proj_dims,
@@ -547,6 +657,10 @@ class MoeCpuHost:
             self.slots.append(dict(
                 x = view(off_x, self.cap_rows * max_hi, torch.half).view(self.cap_rows, max_hi),
                 sel = view(off_sel, self.cap_rows * max_topk, torch.int32).view(self.cap_rows, max_topk),
+                sel_np = np.frombuffer(
+                    self.shm.buf, dtype = np.int32,
+                    count = self.cap_rows * max_topk, offset = sbase + off_sel
+                ).reshape(self.cap_rows, max_topk),
                 w = view(off_w, self.cap_rows * max_topk, torch.half).view(self.cap_rows, max_topk),
                 out = view(off_out, self.cap_rows * max_ho, torch.float).view(self.cap_rows, max_ho),
                 x_dev = gpu_data + off_x,
@@ -556,6 +670,10 @@ class MoeCpuHost:
                 data_ready = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + s * 64,
                 done = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS + s * 64,
                 consumed = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + 2 * 64 * MOE_MAX_SLOTS + s * 64,
+                data_ready_idx = (MOE_SLOT_FLAGS_OFFSET + s * 64) // 4,
+                done_idx = (MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS + s * 64) // 4,
+                consumed_idx = (MOE_SLOT_FLAGS_OFFSET + 2 * 64 * MOE_MAX_SLOTS + s * 64) // 4,
+                pending_consumed_ev = None,
             ))
         # Per-device empty-job gates for the fused kernels (issue writes, collect reads)
         self.dev_count = {}
@@ -568,9 +686,12 @@ class MoeCpuHost:
                 offset = self.layout["wstage_off"] + s * self.wslot_size))
         # Wslot flag banks sit after data_ready/done/consumed (keep in sync with
         # moe_handoff.h's layout comment and the watchdog unblock above)
-        fl = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS
+        fl_off = MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS
+        fl = self.gpu_base_ptr + fl_off
         self.stage_done_addr = [fl + s * 64 for s in range(MOE_MAX_WSLOTS)]
         self.pinned_free_addr = [fl + 64 * MOE_MAX_WSLOTS + s * 64 for s in range(MOE_MAX_WSLOTS)]
+        self._stage_done_idx = [(fl_off + s * 64) // 4 for s in range(MOE_MAX_WSLOTS)]
+        self._pinned_free_idx = [(fl_off + 64 * MOE_MAX_WSLOTS + s * 64) // 4 for s in range(MOE_MAX_WSLOTS)]
         self.v_stage_tail = u32[MOE_STAGE_TAIL_OFFSET // 4 : MOE_STAGE_TAIL_OFFSET // 4 + 1]
         self.v_stage_head = u32[MOE_STAGE_HEAD_OFFSET // 4 : MOE_STAGE_HEAD_OFFSET // 4 + 1]
         self.v_stage_jobs = np.frombuffer(
@@ -591,11 +712,13 @@ class MoeCpuHost:
             time.sleep(0.005)
         self.started = True
         self._flags_u32 = u32
+        self._flags_mv = memoryview(self.shm.buf).cast("I")
         self._start_watchdog()
         kern = "avx512-vbmi" if ext.exl3_moe_cpu_has_avx512_vbmi() else \
                ("avx512-vnni" if ext.exl3_moe_cpu_has_avx512_vnni() else \
                ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar"))
-        print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
+        handoff = "host" if self.host_handoff else "gpu-flag"
+        print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads, handoff={handoff}")
 
     def _start_watchdog(self):
         """
@@ -639,12 +762,137 @@ class MoeCpuHost:
         if self.v_abort[0]:
             raise RuntimeError("CPU MoE worker timed out (abort flag set)")
         self.v_pass_wake[0] += 1
+        _FUTEX_WAKE(self.base_ptr + 256)
+
+    def _ensure_host_dev_state(self, device):
+        """Per-device reusable events and H2D staging buffer for host-driven handoff.
+        Events are pooled (num_slots each) to avoid exhausting ROCm's HSA SharedSignalPool."""
+        key = torch.device(device).index or 0
+        st = self._host_dev_state.get(key)
+        if st is None:
+            st = dict(
+                ev_ready = [torch.cuda.Event() for _ in range(self.num_slots)],
+                ev_consumed = [torch.cuda.Event() for _ in range(self.num_slots)],
+                out_tmp = torch.empty(
+                    (self.cap_rows, self.layout["max_ho"]),
+                    dtype = torch.float,
+                    device = device,
+                ),
+            )
+            self._host_dev_state[key] = st
+        return st
+
+    def _host_wait_flag(self, flag_idx, seq, timeout_s = 30.0):
+        """Wait host-side until shared-memory uint32 flag at word index `flag_idx` reaches
+        `seq` (cyclic GEQ comparison). Tight-spins first for sub-microsecond wakeup latency,
+        then sleeps briefly for long chunks while checking worker liveness and abort."""
+        mv = self._flags_mv
+        if ((mv[flag_idx] - seq) & 0xFFFFFFFF) < 0x80000000:
+            if self.v_abort[0]:
+                raise RuntimeError("CPU MoE worker aborted")
+            return
+        import time
+        t0 = None
+        sleeping = False
+        spins = 0
+        while True:
+            if ((mv[flag_idx] - seq) & 0xFFFFFFFF) < 0x80000000:
+                if self.v_abort[0]:
+                    raise RuntimeError("CPU MoE worker aborted")
+                return
+            if not sleeping:
+                spins += 1
+                if spins & 0xFFFF:
+                    continue
+            if self.v_abort[0] or (self.proc is not None and not self.proc.is_alive()):
+                raise RuntimeError("CPU MoE worker failed while waiting for completion")
+            now = time.monotonic()
+            if t0 is None:
+                t0 = now
+            elif now - t0 > timeout_s:
+                self.v_abort[0] = 1
+                raise RuntimeError(f"CPU MoE worker timed out after {timeout_s:.1f}s (seq {seq})")
+            elif now - t0 > 0.015:
+                sleeping = True
+                time.sleep(0.00005)
+
+    def _host_publish_compute_job(self, layer_idx, rows, topk, slot_idx):
+        """Publish a non-empty compute job directly from the host CPU (no GPU flag kernel)."""
+        import time
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        if self.seq == 0:
+            self.seq = 1
+        seq = self.seq
+        slot = self.slots[slot_idx]
+
+        tail = int(self.v_jobs_tail[0])
+        if ((tail - int(self.v_jobs_head[0])) & 0xFFFFFFFF) >= MOE_JOB_RING - 4:
+            while ((tail - int(self.v_jobs_head[0])) & 0xFFFFFFFF) >= MOE_JOB_RING - 4:
+                if self.v_abort[0] or not self.proc.is_alive():
+                    raise RuntimeError("CPU MoE worker failed (ring stall)")
+                time.sleep(0.0002)
+        job = self.v_jobs[tail % MOE_JOB_RING]
+        job[0] = seq
+        job[1] = layer_idx
+        job[2] = rows
+        job[3] = topk
+        job[4] = slot_idx
+        job[5] = 0    # MOE_JOB_KIND_COMPUTE (host already verified at least one CPU pick)
+        # Write data_ready before jobs_tail so the worker observes data_ready >= seq immediately
+        # on dequeue (x86_64 TSO release ordering).
+        self._flags_mv[slot["data_ready_idx"]] = seq
+        self.v_jobs_tail[0] = (tail + 1) & 0xFFFFFFFF
+        self.slot_last_seq[slot_idx] = seq
+        now = time.monotonic()
+        if now - self._last_job_t > 0.002:
+            _FUTEX_WAKE(self.base_ptr + 256)
+        self._last_job_t = now
+        return seq
+
+    def _host_retire_wslot(self, ws):
+        """Ensure any pending H2D DMA out of pinned weight slot `ws` has finished and publish
+        pinned_free[ws] on the host so the child stager thread may safely reuse `ws`."""
+        pending_seq = self._wslot_dma_pending_seq[ws]
+        if pending_seq:
+            ev = self._wslot_dma_ev[ws]
+            if ev is not None:
+                if not ev.query():
+                    ev.synchronize()
+                self._wslot_dma_ev[ws] = None
+            self._flags_mv[self._pinned_free_idx[ws]] = pending_seq
+            self._wslot_dma_pending_seq[ws] = 0
+
+    def _host_poll_retire_wslots(self):
+        """Non-blocking retirement of completed weight-slot H2D DMAs."""
+        mv = self._flags_mv
+        for ws in range(self.num_wslots):
+            pending_seq = self._wslot_dma_pending_seq[ws]
+            if pending_seq:
+                ev = self._wslot_dma_ev[ws]
+                if ev is None or ev.query():
+                    self._wslot_dma_ev[ws] = None
+                    mv[self._pinned_free_idx[ws]] = pending_seq
+                    self._wslot_dma_pending_seq[ws] = 0
+
+    def _host_retire_all_wslots(self):
+        for ws in range(self.num_wslots):
+            self._host_retire_wslot(ws)
+
+    def quiesce(self):
+        """Retire all pending host-driven tracking state after an external all-device sync
+        (e.g. before a dynamic expert swap sweep)."""
+        if not self.started:
+            return
+        if self.host_handoff:
+            self._host_retire_all_wslots()
+            if self.slots:
+                for slot in self.slots:
+                    slot["pending_consumed_ev"] = None
 
     def submit(self, layer_idx, y, selected_experts, routing_weights):
         """
         Enqueue the routed-expert computation for one offloaded layer onto the current CUDA
-        stream; returns the (asynchronously filled) float output tensor. Never synchronizes the
-        host with the stream.
+        stream; returns the float output tensor.
         """
         # Device guard: the flag kernels launch on the *current* device's current stream, which
         # need not match the layer's device (e.g. a model loaded entirely on cuda:1)
@@ -658,7 +906,10 @@ class MoeCpuHost:
                 ev0 = torch.cuda.Event(enable_timing = True)
                 ev1 = torch.cuda.Event(enable_timing = True)
                 ev0.record()
-                jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+                jobs, rtmp = self._issue_compute(
+                    layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                    publish_now = True,
+                )
                 self._collect_compute(jobs, out, rtmp, h)
                 ev1.record()
                 self._prof_ev.append((ev0, ev1))
@@ -672,27 +923,31 @@ class MoeCpuHost:
                               f"max {done_ms[-1]:.3f}", flush = True)
                     self._prof_ev = self._prof_ev[-1:]
             else:
-                jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+                jobs, rtmp = self._issue_compute(
+                    layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                    publish_now = True,
+                )
                 self._collect_compute(jobs, out, rtmp, h)
         return out
 
     def submit_issue(self, layer_idx, y, selected_experts, routing_weights):
         """
-        Two-phase submit for the per-layer expert split: stage this layer's inputs and publish
-        the compute job(s) nwo, defer the stream-side waits and readbacks to submit_collect so
-        the caller can enqueue its own GPU expert work in between. That work then executes
-        concurrently with the worker instead of behind the flag wait.
+        Two-phase submit for the per-layer expert split: stage this layer's inputs now and
+        defer the waits and readbacks to submit_collect so the caller can enqueue its own GPU
+        expert work in between. That work then executes concurrently with the worker.
         """
         with torch.cuda.device(y.device):
             spec = self.specs[layer_idx]
             h = y.shape[1]
             out = torch.empty((y.shape[0], h), dtype = torch.float, device = y.device)
-            jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+            jobs, rtmp = self._issue_compute(
+                layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                publish_now = False,
+            )
         return (jobs, rtmp, out, h, y.device)
 
     def submit_collect(self, handle):
-        """Enqueue the deferred flag waits and readbacks; returns the (asynchronously
-        filled) output tensor. Never synchronizes the host."""
+        """Complete the deferred waits and readbacks; returns the output tensor."""
         jobs, rtmp, out, h, dev = handle
         with torch.cuda.device(dev):
             self._collect_compute(jobs, out, rtmp, h)
@@ -706,8 +961,13 @@ class MoeCpuHost:
         cast, the zero-pad and three cudaMemcpyAsync launches), doubling as moe_split_map in
         dynamic-placement mode (in-place sel translate + hit histogram). When no selected
         expert is CPU-resident, the activation/weight payload is skipped entirely, the
-        worker skips the compute, and the fused collect skips the readback: an inactive
-        layer costs two flag memops and two near-empty kernels, and no PCIe payload.
+        worker skips the compute, and the collect skips the readback.
+
+        In host-driven mode (default on ROCm/HIP), no GPU flag wait/write kernels are emitted:
+        this records a lightweight CUDA event after moe_split_issue and returns immediately so
+        the caller enqueues GPU experts right away; submit_collect_fused waits ONLY on that
+        event, runs CPU compute while GPU experts execute concurrently, and enqueues an async
+        H2D copy + in-place add.
 
         Returns None if the job shape does not fit the single-slot fast path (caller falls
         back to the copy path). selected_experts must hold RAW router ids here; translation
@@ -715,11 +975,40 @@ class MoeCpuHost:
         """
         rows = y.shape[0]
         spec = self.specs[layer_idx]
-        if rows > self.cap_rows or not (y.is_contiguous() and routing_weights.is_contiguous()):
+        if rows > self.cap_rows or not (
+            y.is_contiguous() and routing_weights.is_contiguous() and selected_experts.is_contiguous()
+        ):
             return None
         h_ = y.shape[1]
         hi = spec["hi"]
         dev = y.device
+        if self.host_handoff:
+            with torch.cuda.device(dev):
+                counts = self.dev_count.get(dev)
+                if counts is None:
+                    counts = self.dev_count[dev] = \
+                        torch.zeros((self.num_slots,), dtype = torch.int32, device = dev)
+                hst = self._ensure_host_dev_state(dev)
+                slot_idx = self.next_slot
+                self.next_slot = (self.next_slot + 1) % self.num_slots
+                slot = self.slots[slot_idx]
+                prev_ev = slot["pending_consumed_ev"]
+                if prev_ev is not None:
+                    if not prev_ev.query():
+                        prev_ev.synchronize()
+                    slot["pending_consumed_ev"] = None
+                ext.moe_split_issue(
+                    selected_experts.view(-1), split_map, split_hist,
+                    y, routing_weights,
+                    slot["sel_dev"], slot["x_dev"], slot["w_dev"],
+                    counts, slot_idx, hi, first_cpu,
+                )
+                ev_ready = hst["ev_ready"][slot_idx]
+                ev_ready.record()
+            return (
+                "host", layer_idx, slot_idx, rows, h_, spec["ho"], spec["topk"],
+                dev, ev_ready, hst["ev_consumed"][slot_idx], hst["out_tmp"],
+            )
         with torch.cuda.device(dev):
             counts = self.dev_count.get(dev)
             if counts is None:
@@ -761,9 +1050,22 @@ class MoeCpuHost:
         return (seq, slot_idx, rows, h_, spec["ho"], dev, counts)
 
     def submit_collect_fused(self, handle, final_2d):
-        """Fold the worker's partial into final_2d (rows, h) in place, straight from the
-        pinned slot, or, for a job the issue kernel recorded as empty, do nothing (no
-        PCIe reads). Never synchronizes the host."""
+        """Fold the worker's partial into final_2d (rows, h) in place, or skip completely when
+        no selected expert was CPU-resident."""
+        if handle[0] == "host":
+            _, layer_idx, slot_idx, rows, h_, ho, topk, dev, ev_ready, ev_consumed, out_tmp = handle
+            slot = self.slots[slot_idx]
+            ev_ready.synchronize()
+            if not (slot["sel_np"][:rows] >= 0).any():
+                return
+            seq = self._host_publish_compute_job(layer_idx, rows, topk, slot_idx)
+            self._host_wait_flag(slot["done_idx"], seq)
+            with torch.cuda.device(dev):
+                out_tmp[:rows].copy_(slot["out"][:rows], non_blocking = True)
+                final_2d.add_(out_tmp[:rows, :h_])
+                ev_consumed.record()
+                slot["pending_consumed_ev"] = ev_consumed
+            return
         seq, slot_idx, rows, h_, ho, dev, counts = handle
         slot = self.slots[slot_idx]
         with torch.cuda.device(dev):
@@ -771,7 +1073,98 @@ class MoeCpuHost:
             ext.moe_split_collect_add(final_2d, slot["out_dev"], counts, slot_idx, ho)
             ext.exl3_moe_flag_write(slot["consumed"], seq)
 
-    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h):
+    def _issue_compute_host(self, layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                            publish_now = False):
+        """Host-driven variant of _issue_compute (zero GPU flag wait/write kernels). Caller holds
+        device guard."""
+        rows = y.shape[0]
+        h_ = y.shape[1]
+        hi = spec["hi"]
+        ho = spec["ho"]
+        sel32 = selected_experts.to(torch.int32)
+        y_pad = torch.nn.functional.pad(y, (0, hi - h_)) if hi != h_ else y
+        hst = self._ensure_host_dev_state(y.device)
+        jobs = []
+        for a in range(0, rows, self.cap_rows):
+            if len(jobs) >= self.num_slots:
+                self._collect_one_host(jobs.pop(0), out, h)
+            b = min(a + self.cap_rows, rows)
+            n = b - a
+            slot_idx = self.next_slot
+            self.next_slot = (self.next_slot + 1) % self.num_slots
+            slot = self.slots[slot_idx]
+            prev_ev = slot["pending_consumed_ev"]
+            if prev_ev is not None:
+                if not prev_ev.query():
+                    prev_ev.synchronize()
+                slot["pending_consumed_ev"] = None
+
+            slot["x"][:n].copy_(y_pad[a:b], non_blocking = True)
+            slot["sel"][:n].copy_(sel32[a:b], non_blocking = True)
+            slot["w"][:n].copy_(routing_weights[a:b], non_blocking = True)
+            ev_ready = hst["ev_ready"][slot_idx]
+            ev_ready.record()
+            ev_consumed = hst["ev_consumed"][slot_idx]
+            out_tmp = hst["out_tmp"]
+
+            if publish_now:
+                ev_ready.synchronize()
+                if (slot["sel_np"][:n] >= 0).any():
+                    seq = self._host_publish_compute_job(layer_idx, n, spec["topk"], slot_idx)
+                    jobs.append(("host", seq, slot_idx, a, b, n, layer_idx, spec["topk"], ho,
+                                 None, ev_consumed, out_tmp))
+                else:
+                    jobs.append(("host_empty", 0, slot_idx, a, b, n, layer_idx, spec["topk"], ho,
+                                 None, ev_consumed, out_tmp))
+            else:
+                jobs.append(("host_deferred", 0, slot_idx, a, b, n, layer_idx, spec["topk"], ho,
+                             ev_ready, ev_consumed, out_tmp))
+        return jobs, None
+
+    def _collect_one_host(self, job, out, h):
+        kind, seq, slot_idx, a, b, n, layer_idx, topk, ho, ev_ready, ev_consumed, out_tmp = job
+        slot = self.slots[slot_idx]
+        if kind == "host_deferred":
+            ev_ready.synchronize()
+            if not (slot["sel_np"][:n] >= 0).any():
+                out[a:b].zero_()
+                return
+            seq = self._host_publish_compute_job(layer_idx, n, topk, slot_idx)
+        elif kind == "host_empty":
+            out[a:b].zero_()
+            return
+        self._host_wait_flag(slot["done_idx"], seq)
+        if ho == h:
+            out[a:b].copy_(slot["out"][:n], non_blocking = True)
+        else:
+            out_tmp[:n].copy_(slot["out"][:n], non_blocking = True)
+            out[a:b].copy_(out_tmp[:n, :h])
+        ev_consumed.record()
+        slot["pending_consumed_ev"] = ev_consumed
+
+    def _collect_compute_host(self, jobs, out, h):
+        if len(jobs) > 1:
+            published = []
+            for job in jobs:
+                kind, seq, slot_idx, a, b, n, layer_idx, topk, ho, ev_ready, ev_consumed, out_tmp = job
+                if kind == "host_deferred":
+                    slot = self.slots[slot_idx]
+                    ev_ready.synchronize()
+                    if (slot["sel_np"][:n] >= 0).any():
+                        seq = self._host_publish_compute_job(layer_idx, n, topk, slot_idx)
+                        published.append(("host", seq, slot_idx, a, b, n, layer_idx, topk, ho,
+                                          None, ev_consumed, out_tmp))
+                    else:
+                        published.append(("host_empty", 0, slot_idx, a, b, n, layer_idx, topk, ho,
+                                          None, ev_consumed, out_tmp))
+                else:
+                    published.append(job)
+            jobs = published
+        for job in jobs:
+            self._collect_one_host(job, out, h)
+
+    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                       publish_now = False):
         """
         Stage inputs and publish one compute job per cap_rows chunk (descriptors, D2H copies
         and data_ready flags only). Waits and readbacks are deferred to _collect_compute so
@@ -783,6 +1176,11 @@ class MoeCpuHost:
         worker's next compute could overwrite a slot output the deferred readback had not
         fetched yet. Caller holds device guard.
         """
+        if self.host_handoff:
+            return self._issue_compute_host(
+                layer_idx, y, selected_experts, routing_weights, spec, out, h,
+                publish_now = publish_now,
+            )
         rows = y.shape[0]
         h_ = y.shape[1]
         hi = spec["hi"]
@@ -855,6 +1253,9 @@ class MoeCpuHost:
         """Wait for each still-pending job and read its output back; the padded width is
         trimmed on the GPU. Jobs beyond the slot count were already collected inline by the
         issue loop's sliding window. Caller holds the device guard."""
+        if self.host_handoff:
+            self._collect_compute_host(jobs, out, h)
+            return
         for job in jobs:
             self._collect_one(job, out, rtmp, h)
 
@@ -944,6 +1345,16 @@ class MoeCpuHost:
             gf = g.float().clamp(max = lim)
             uf = u.float().clamp(-lim, lim)
             return ((uf + 1.0) * gf * torch.sigmoid(1.702 * gf)).half()
+        if act == 4:
+            gcap = spec["act_limit"]
+            ucap = spec.get("act_up_limit", 0.0)
+            gf, uf = g.float(), u.float()
+            sig = torch.sigmoid(gf)
+            if gcap > 0.0:
+                gf = gcap * torch.tanh(gf / gcap)
+            if ucap > 0.0:
+                uf = ucap * torch.tanh(uf / ucap)
+            return (gf * sig * uf).half()
         uf = torch.nn.functional.relu(u.float())
         return (uf * uf).half()
 
@@ -957,6 +1368,74 @@ class MoeCpuHost:
         if msg[0] != "ok":
             raise RuntimeError(f"CPU MoE worker expert install failed: {msg[1] if len(msg) > 1 else msg}")
 
+    def _enqueue_stage_job(self, layer_idx, batch):
+        """Publish one weight-staging job into the stage ring and wake the child stager."""
+        ws = self.next_wslot
+        self.next_wslot = (self.next_wslot + 1) % self.num_wslots
+        self.wseq = (self.wseq + 1) & 0xFFFFFFFF
+        if self.wseq == 0:
+            self.wseq = 1
+        seq = self.wseq
+
+        stail = int(self.v_stage_tail[0])
+        while ((stail - int(self.v_stage_head[0])) & 0xFFFFFFFF) >= MOE_STAGE_RING - 2:
+            import time
+            if self.v_abort[0] or not self.proc.is_alive():
+                raise RuntimeError("CPU MoE worker failed (stage ring stall)")
+            time.sleep(0.0002)
+        job = self.v_stage_jobs[stail % MOE_STAGE_RING]
+        job[0] = seq
+        job[1] = layer_idx
+        job[2] = len(batch)
+        job[3] = 0
+        job[4] = ws
+        job[5] = 1    # MOE_JOB_KIND_STAGE
+        job[6] = self.wslot_prev_seq[ws]
+        for bi, e in enumerate(batch):
+            job[7 + bi] = e
+        self.v_stage_tail[0] = (stail + 1) & 0xFFFFFFFF
+        self.wslot_prev_seq[ws] = seq
+        _FUTEX_WAKE(self.base_ptr + MOE_STAGE_TAIL_OFFSET)
+        return ws, seq
+
+    def submit_prefill_split(self, layer_idx, y, selected_experts, routing_weights):
+        """
+        Split-MoE variant of submit_prefill returning (cpu_partial, cpu_pending): when no
+        expert reaches stream_t (e.g. T=49 on a 128-expert model), falls back to non-blocking
+        two-phase submit_issue instead of synchronous submit(), so the CPU tail overlaps this
+        layer's GPU experts instead of serializing ahead of them.
+        """
+        spec = self.specs[layer_idx]
+        rows = y.shape[0]
+        if (rows < self.stream_min_rows or rows < self.stream_t
+                or spec.get("expert_bytes") is None
+                or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
+            return None, self.submit_issue(layer_idx, y, selected_experts, routing_weights)
+
+        with torch.cuda.device(y.device):
+            st = self._ensure_stream_state(y.device)
+            if rows < st["stream_t"]:
+                return None, self.submit_issue(layer_idx, y, selected_experts, routing_weights)
+            E = spec["num_experts"]
+            flat = selected_experts.reshape(-1)
+            shifted = flat + 1
+            counts1 = torch.zeros(E + 1, dtype = torch.long, device = flat.device)
+            counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
+            counts1_h = counts1.tolist()
+            neg, counts_h = counts1_h[0], counts1_h[1:]
+            if sum(counts_h) == 0:
+                return None, None
+            streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            if TUNING.stream_debug:
+                n_str = sum(counts_h[e] for e in streamed)
+                print(f" -- stream L{layer_idx}: rows {rows}, streamed experts "
+                      f"{len(streamed)}/{E}, assignments {n_str}/{sum(counts_h)}")
+            if not streamed:
+                return None, self.submit_issue(layer_idx, y, selected_experts, routing_weights)
+            return self._submit_prefill_streamed(
+                layer_idx, y, selected_experts, routing_weights, spec, streamed, st,
+                counts_h, flat, shifted, neg), None
+
     def submit_prefill(self, layer_idx, y, selected_experts, routing_weights):
         """
         Split the routed-expert workload by per-expert token count: hot experts (count >=
@@ -969,12 +1448,15 @@ class MoeCpuHost:
         """
         spec = self.specs[layer_idx]
         rows = y.shape[0]
-        if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
+        if (rows < self.stream_min_rows or rows < self.stream_t
+                or spec.get("expert_bytes") is None
                 or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
             return self.submit(layer_idx, y, selected_experts, routing_weights)
 
         with torch.cuda.device(y.device):
             st = self._ensure_stream_state(y.device)
+            if rows < st["stream_t"]:
+                return self.submit(layer_idx, y, selected_experts, routing_weights)
             E = spec["num_experts"]
             flat = selected_experts.reshape(-1)
             # Shifted histogram so any -1 sentinels land in bin 0 instead of polluting expert 0.
@@ -1019,8 +1501,9 @@ class MoeCpuHost:
         # CPU tail: mask streamed assignments, then compress to rows that still carry work (a
         # nearly-fully-streamed layer otherwise pays a full cap_rows-chunked pass of no-ops).
         # Issue only; the waits and readbacks come after the streamed batches are enqueued.
-        # The streamed table is built host-side and indexed with the shifted ids (entry 0 is the
-        # -1 sentinel, always False), replacing the index_put/clamp/compare/and kernel chain
+        # In host-driven mode, publish_now=True starts the CPU compute pool immediately (tidx
+        # nonzero already synced the stream) so the CPU crunches the tail in parallel with the
+        # streamed GPU batches below.
         table = np.zeros(E + 1, dtype = np.bool_)
         for e in streamed:
             table[e + 1] = True
@@ -1034,7 +1517,9 @@ class MoeCpuHost:
             out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
             tail_jobs, rtmp = self._issue_compute(
                 layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
-                routing_weights.index_select(0, tidx), spec, out_t, h)
+                routing_weights.index_select(0, tidx), spec, out_t, h,
+                publish_now = True,
+            )
 
         aux = self.aux[layer_idx]
         pd = spec["proj_dims"]
@@ -1050,7 +1535,7 @@ class MoeCpuHost:
         # eligibility as support_fused on the GPU side: mul1 (given), silu/gelu gated or relu2
         # gateless, no per-expert biases, no padded dims
         fused_t = st["fused_t"] if (
-            spec["activation"] in (0, 1, 2) and spec["hi"] == h and spec["ho"] == h
+            spec["activation"] in (0, 1, 2, 4) and spec["hi"] == h and spec["ho"] == h
             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
         ) else 0
         fbufs = None
@@ -1064,43 +1549,45 @@ class MoeCpuHost:
                     for dim in (key[0], key[0], key[1], key[1]))
                 st["fused_bufs"][key] = fbufs
 
-        for i0 in range(0, len(streamed), per_slot):
-            batch = streamed[i0:i0 + per_slot]
-            ws = self.next_wslot
-            self.next_wslot = (self.next_wslot + 1) % self.num_wslots
-            self.wseq += 1
-            seq = self.wseq
+        batches = [streamed[i0 : i0 + per_slot] for i0 in range(0, len(streamed), per_slot)]
+        if self.host_handoff:
+            # Previous layer's streamed DMAs are already complete (counts1.tolist() synced);
+            # retiring them updates pinned_free so the stager can immediately fill all wslots.
+            self._host_retire_all_wslots()
+            staged_meta = [None] * len(batches)
+            for pre in range(min(len(batches), self.num_wslots)):
+                staged_meta[pre] = self._enqueue_stage_job(layer_idx, batches[pre])
+        else:
+            staged_meta = None
 
-            # Stage job: its own ring, consumed by the worker's dedicated stager thread, so the
-            # weight memcpys overlap the compute pool's work on the tail
-            stail = int(self.v_stage_tail[0])
-            while stail - int(self.v_stage_head[0]) >= MOE_STAGE_RING - 2:
-                import time
-                if self.v_abort[0] or not self.proc.is_alive():
-                    raise RuntimeError("CPU MoE worker failed (stage ring stall)")
-                time.sleep(0.0002)
-            job = self.v_stage_jobs[stail % MOE_STAGE_RING]
-            job[0] = seq
-            job[1] = layer_idx
-            job[2] = len(batch)
-            job[3] = 0
-            job[4] = ws
-            job[5] = 1    # MOE_JOB_KIND_STAGE
-            job[6] = self.wslot_prev_seq[ws]
-            for bi, e in enumerate(batch):
-                job[7 + bi] = e
-            self.v_stage_tail[0] = stail + 1
-            self.wslot_prev_seq[ws] = seq
-
+        for b_idx, batch in enumerate(batches):
             used = (len(batch) * exp_b) // 2
-            with torch.cuda.stream(copy_stream):
-                if st["wslot_used"][ws]:
-                    copy_stream.wait_event(st["wconsumed_ev"][ws])
-                ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
-                st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
-                ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
-                st["wready_ev"][ws].record(copy_stream)
-            st["wslot_used"][ws] = True
+            if self.host_handoff:
+                ws, seq = staged_meta[b_idx]
+                self._host_retire_wslot(ws)
+                self._host_wait_flag(self._stage_done_idx[ws], seq)
+                with torch.cuda.stream(copy_stream):
+                    if st["wslot_used"][ws]:
+                        copy_stream.wait_event(st["wconsumed_ev"][ws])
+                    st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
+                    st["wready_ev"][ws].record(copy_stream)
+                self._wslot_dma_pending_seq[ws] = seq
+                self._wslot_dma_ev[ws] = st["wready_ev"][ws]
+                st["wslot_used"][ws] = True
+                # Look ahead so the child stager overlaps next batch's memcpy with GPU compute
+                nxt = b_idx + self.num_wslots
+                if nxt < len(batches):
+                    staged_meta[nxt] = self._enqueue_stage_job(layer_idx, batches[nxt])
+            else:
+                ws, seq = self._enqueue_stage_job(layer_idx, batch)
+                with torch.cuda.stream(copy_stream):
+                    if st["wslot_used"][ws]:
+                        copy_stream.wait_event(st["wconsumed_ev"][ws])
+                    ext.exl3_moe_flag_wait(self.stage_done_addr[ws], seq, abort)
+                    st["vram_slots"][ws][:used].copy_(self.wviews[ws][:used], non_blocking = True)
+                    ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
+                    st["wready_ev"][ws].record(copy_stream)
+                st["wslot_used"][ws] = True
 
             # Compute the batch on the current stream once the DMA lands
             torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
@@ -1142,14 +1629,16 @@ class MoeCpuHost:
                 wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
                 Ku, Kd = pd["u"][2], pd["d"][2]
                 Kg = pd["g"][2] if gated else Ku
+                gpu_act = 3 if spec["activation"] == 4 else spec["activation"]
                 ext.exl3_moe(
                     y, out, ec, tok, wts,
                     fbufs[0], fbufs[1], fbufs[2], fbufs[3],
-                    spec["activation"], Kg, Ku, Kd,
+                    gpu_act, Kg, Ku, Kd,
                     tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
                     tblt[6], tblt[7], tblt[8],
                     False, True, False, True, False, True,
-                    float(spec["act_limit"] or 0.0), n_fused)
+                    float(spec["act_limit"] or 0.0), n_fused,
+                    *( (float(spec.get("act_up_limit", 0.0) or 0.0),) if gpu_act == 3 else () ))
 
             # Heavy tier: per-expert reconstruct
             for bi, e, idx, wseg in per_e:
@@ -1183,6 +1672,8 @@ class MoeCpuHost:
                                      st["w_scratch"])
                 out.index_add_(0, idx, dy[:, :h].float() * we)
             st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
+            if self.host_handoff:
+                self._host_poll_retire_wslots()
 
         # Collect the CPU tail (by now usually complete) and merge
         if tail_jobs:
@@ -1207,6 +1698,8 @@ class MoeCpuHost:
             try:
                 if self.started and self.shm is not None:
                     self.v_quit[0] = 1
+                    _FUTEX_WAKE(self.base_ptr + 256)
+                    _FUTEX_WAKE(self.base_ptr + MOE_STAGE_TAIL_OFFSET)
                     # The child's main thread serves the pipe at runtime (expert installs);
                     # the flag stops its compute thread, the message unblocks the recv loop
                     if self.conn is not None:
@@ -1245,10 +1738,19 @@ class MoeCpuHost:
             self.slots = None
             self.wviews = None
             self.sstate = None
+            self._host_dev_state = {}
+            self._wslot_dma_ev = [None] * MOE_MAX_WSLOTS
+            self._wslot_dma_pending_seq = [0] * MOE_MAX_WSLOTS
             self.v_quit = self.v_pass_wake = self.v_abort = self.v_ready = None
             self.v_jobs_tail = self.v_jobs_head = self.v_jobs = None
             self.v_stage_tail = self.v_stage_head = self.v_stage_jobs = None
             self._flags_u32 = None
+            if self._flags_mv is not None:
+                try:
+                    self._flags_mv.release()
+                except Exception:
+                    pass
+                self._flags_mv = None
             import gc
             gc.collect()
             try:
@@ -1258,4 +1760,10 @@ class MoeCpuHost:
                 pass
             self.shm = None
         self.started = False
+        self.seq = 0
+        self.wseq = 0
+        self.next_slot = 0
+        self.next_wslot = 0
+        self.slot_last_seq = [0] * MOE_MAX_SLOTS
+        self.wslot_prev_seq = [0] * MOE_MAX_WSLOTS
         self.by_key = {}

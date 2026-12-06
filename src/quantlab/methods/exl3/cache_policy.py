@@ -9,7 +9,8 @@ from pathlib import Path
 import re
 
 MAX_BYTES = 1024 * 1024
-FORMATS = frozenset(("q4", "q5", "q6", "q8", "aster5"))
+FORMATS = frozenset(("q4", "q5", "q6", "q8", "aster5", "turbo4", "turbo4_qjl"))
+_SYMMETRIC_NONUNIFORM = ("aster5", "turbo4", "turbo4_qjl")
 
 
 def _fields(value, required, optional=()):
@@ -39,8 +40,9 @@ def _validate(policy):
             k, v = entry["k"], entry["v"]
             if not isinstance(k, str) or not isinstance(v, str) or k not in FORMATS or v not in FORMATS:
                 raise ValueError("Unsupported cache policy precision")
-            if (k == "aster5") != (v == "aster5"):
-                raise ValueError("Aster5 requires both K and V in each selected layer")
+            for fmt in _SYMMETRIC_NONUNIFORM:
+                if (k == fmt) != (v == fmt):
+                    raise ValueError(f"{fmt} requires both K and V in each selected layer")
     return policy
 
 

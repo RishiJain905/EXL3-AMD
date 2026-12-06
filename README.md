@@ -123,8 +123,8 @@ The server has no overall lifetime timeout or default request deadline. Output c
 | `--cache-type f16\|q8\|q6\|q5\|q4\|aster5` | Both KV precisions; default f16; aster5 is experimental |
 | `--cache-policy POLICY.json` | Experimental per-layer precision profile; see the [Stage 2 contract](docs/KVCache-Research/STAGE2.md) |
 | `-ctk`, `-ctv` | Separate K/V precision; both quantized or both f16 |
-| `--spec-type draft-mtp` | Integrated MTP; drafting is off by default |
-| `--spec-draft-n-max` | Draft depth 0–8; draft-mtp alone selects 2 |
+| `--spec-type draft-mtp\|draft-dspark` | Integrated MTP or DSpark block drafter (`mtp.safetensors`); drafting is off by default |
+| `--spec-draft-n-max` | Draft depth 0–8; `draft-mtp` alone selects 2, `draft-dspark` alone selects 3 |
 | `--draft-confidence` | Optional adaptive confidence, strictly between 0 and 1 |
 | `--attention-profile auto\|default\|long` | Automatic measured scheduling; inherited and legacy long profiles for diagnosis |
 | `--prefill-staging on\|off` | Quantized KV: stage each prefill window to an FP16 scratch (about 4 KiB per context token for MiMo 9B) for the faster FP16 kernel; default on, `off` is diagnostic. [Long-context prefill](docs/PREFILL-ATTENTION.md) |
@@ -136,7 +136,7 @@ The server has no overall lifetime timeout or default request deadline. Output c
 | `--prefix-cache on\|off` | Serve: reuse matching KV/recurrent checkpoints; default off, up to 1 GiB host checkpoint memory |
 | `--warmup on\|off` | Serve: compile first-use GPU kernels before ready; default on, `off` is diagnostic. [Cold start](docs/COLD-START.md) |
 | `--spec-sampling on\|off` | Serve with MTP: speculative sampling for sampled requests (draft samples its own proposal, exact acceptance/resampling); default on, `off` is diagnostic. [Speculative sampling](docs/SPECULATIVE-SAMPLING.md) |
-| `-ncmoe / --n-cpu-moe`, `--cpu-moe all` | Keep first-N (or all) MoE-layer experts on CPU; MoE models only, not validated on GPU |
+| `-ncmoe / --n-cpu-moe`, `--cpu-moe all`, `--moe-cpu-split K` | Keep first-N (or all) MoE layers' experts on CPU, or split tail K experts per layer onto CPU (overlapped with GPU); MoE models only |
 
 Context must fit model metadata and memory, including output, reasoning, and draft reserve. Allocation alone is not useful-context validation. GGUF names such as `q8_0`, separate draft-model files, and most llama.cpp knobs (`ngl`, `mmap`, RoPE overrides) are unsupported; only the mapped `-b` and `-ncmoe` analogues exist. See [KV cache](docs/KV-CACHE.md) and [long context](docs/LONG-CONTEXT.md).
 

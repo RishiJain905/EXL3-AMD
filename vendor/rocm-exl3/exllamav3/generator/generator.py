@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 from ..model.model import Model
 from ..cache.cache import Cache
@@ -713,10 +714,12 @@ class Generator:
     def iterate_draftmodel_dflash_gen(self, results: list):
 
         self._draft_conf_round = None
+        self._dspark_tree_round = None
 
         # Get shape of active batch
         batch_size = 0
         max_seq_len = 0
+        tree_job = None
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             max_seq_len = max(
@@ -725,11 +728,50 @@ class Generator:
                 job.get_max_seq_len() + self.draft_model.config.block_size + 1
             )
             batch_size += 1
+            if batch_size == 1:
+                tree_job = job
         if batch_size == 0:
+            return None
+
+        # If a DSpark drafter has no initialized RNN latent yet (e.g. 1-token prompt or
+        # restored checkpoint without draft state), run one normal target step first so
+        # update_kv_from_target populates _f_rnn and local rings cleanly.
+        if hasattr(self.draft_model, "_f_rnn") and getattr(self.draft_model, "_f_rnn", None) is None:
             return None
 
         # The diffusion drafter always runs at its fixed block size, dynamic window truncates the drafted block
         window = self.num_draft_tokens
+
+        # Opt-in native single-forward DSparkDraftTree (EXL3_DSPARK_TREE=1) when single-job
+        # decode is backed by the C++ Inkling2DecodeRunner (read-only tree verify + commit_tree_path).
+        use_dspark_tree = False
+        tree_nodes = 8
+        tree_max_depth = 0
+        if (
+            batch_size == 1
+            and tree_job is not None
+            and self.draft_calibrator is None
+            and os.environ.get("EXL3_DSPARK_TREE", "0").strip() == "1"
+            and os.environ.get("EXL3_INKLING2_DECODE_RUNNER", "1").strip().lower() not in ("0", "false", "off", "no")
+            and len(tree_job.sequences) == 1
+            and not tree_job.filters
+            and not tree_job.banned_strings
+            and tree_job.recurrent_state is not None
+            and tree_job.forced_ids is None
+            and hasattr(self.draft_model, "sample_tree_from_state")
+            and hasattr(self.model, "commit_dspark_tree_path")
+            and hasattr(self.model, "_get_or_build_decode_runner")
+            and not getattr(self.model, "_decode_runner_disabled", False)
+            and not getattr(self.model.config, "moe_cpu_hosts", None)
+        ):
+            seq0 = tree_job.sequences[0]
+            cap_rem = len(seq0.allocated_pages) * PAGE_SIZE - seq0.kv_position
+            tree_nodes = max(2, min(12, int(os.environ.get("EXL3_DSPARK_TREE_NODES", "8").strip())))
+            tree_max_depth = min(self.draft_model.config.block_size - 1, max(0, cap_rem - 1))
+            if tree_max_depth >= 1:
+                runner = self.model._get_or_build_decode_runner()
+                if runner is not None and self.model._bind_decode_runner_cache(runner, self.cache):
+                    use_dspark_tree = True
 
         # Create block index table for batch
         max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
@@ -763,8 +805,36 @@ class Generator:
             "cache": self.draft_cache,
             "cache_seqlens": cache_seqlens,
         }
+        if use_dspark_tree:
+            params["num_draft_tokens"] = min(tree_max_depth, max(window, tree_nodes - 1))
+            out_state = self.draft_model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
+            tree = self.draft_model.sample_tree_from_state(
+                out_state,
+                params,
+                max_nodes = tree_nodes,
+                max_branches = int(os.environ.get("EXL3_DSPARK_TREE_BRANCHES", "3").strip()),
+                branch_reach_thr = float(os.environ.get("EXL3_DSPARK_TREE_THR", "0.06").strip()),
+                max_branch_depth = int(os.environ.get("EXL3_DSPARK_TREE_DEPTH", "3").strip()),
+            )
+            if tree.num_nodes <= 1:
+                return None
+            # High-confidence pure-linear tree: bypass commit_tree_path via normal linear verify when it fits
+            if len(tree.branches) <= 1 and (tree.num_nodes - 1) <= self.draft_ids_pinned.shape[1]:
+                lin_len = tree.num_nodes - 1
+                self.draft_ids_pinned[0, :lin_len].copy_(
+                    torch.tensor(tree.token_ids[1:], dtype = torch.long)
+                )
+                return self.draft_ids_pinned[:1, :lin_len]
+            self._dspark_tree_round = tree
+            return None
+
         if self.draft_calibrator is not None:
             params["export_draft_conf"] = True
+        else:
+            params["num_draft_tokens"] = window
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
@@ -849,7 +919,200 @@ class Generator:
         return buf[:rows]
 
 
+    def _iterate_gen_dspark_tree(self, results: list, tree):
+        """Single-forward read-only DSparkDraftTree verification + winning-path KV/conv commit."""
+        job = None
+        for cand in self.active_jobs:
+            if cand.is_prefill_done():
+                job = cand
+                break
+        if job is None:
+            return
+
+        if job.time_first_token is None:
+            cuda_sync_active()
+            job.time_first_token = time.time()
+
+        seq = job.sequences[0]
+        M = tree.num_nodes
+        max_depth = max(tree.tree_depths) if tree.tree_depths else 0
+        max_seq_len = seq.kv_position + max_depth + 1
+        max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        max_pages_batch = (max_pages_batch + 15) // 16 * 16
+
+        block_index = self._staging("block_index", 1, max_pages_batch)
+        block_index.zero_()
+        seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
+        block_index[0:1, :seq_block_index.shape[-1]].copy_(seq_block_index)
+
+        cache_seqlens = self._staging("cache_seqlens", 1)
+        cache_seqlens[0] = seq.kv_position
+
+        batch_ids = self._staging("dspark_tree_ids", 1, M, torch.long)
+        batch_ids[0, :M].copy_(torch.tensor(tree.token_ids, dtype = torch.long))
+
+        params = {
+            "attn_mode": "flash_attn",
+            "block_table": block_index,
+            "cache": self.cache,
+            "cache_seqlens": cache_seqlens,
+            "recurrent_states": [job.recurrent_state],
+            "indexed_embeddings": list(job.embeddings),
+            "positions": None,
+            "recurrent_history": False,
+            "pinned_staging": True,
+            "dspark_tree": tree,
+            "dspark_tree_save_staging": True,
+        }
+        if self.draft_model:
+            params.update(self.draft_model.draft_verifier_params)
+
+        batch_logits = self.model.forward(
+            input_ids = batch_ids,
+            params = params,
+        )
+
+        shortlist = getattr(self.model, "quantlab_shortlist", None)
+        if shortlist is not None:
+            shortlist.update(batch_logits)
+
+        job.prepare_logit_mask()
+        job.prepare_sampling_past_ids()
+
+        greedy_tokens = None
+        if getattr(self, "quantlab_batch_greedy", False):
+            from quantlab.methods.exl3.optimizations import can_batch_greedy
+            if can_batch_greedy(job, batch_logits):
+                greedy_tokens = job.sampler.forward(
+                    batch_logits, rand_u32 = 0, tokenizer = self.tokenizer
+                ).cpu()
+
+        children: list[list[int]] = [[] for _ in range(M)]
+        for i in range(1, M):
+            p = tree.tree_parent_idx[i]
+            if p >= 0:
+                children[p].append(i)
+
+        accepted_nodes: list[int] = [0]
+        cur = 0
+        completed_jobs = []
+        requeuing_jobs = []
+        draft_candidates = M - 1
+
+        while True:
+            # Record node `cur`'s input token on the active page before receive_sample advances kv_position
+            skvp = seq.kv_position
+            page = seq.allocated_pages[skvp // PAGE_SIZE]
+            assert page.ref_count == 1
+            page.sequence[0, page.kv_position] = tree.token_ids[cur]
+            page.kv_position += 1
+            page.can_revert = False
+
+            token_logits = batch_logits[:, cur:cur + 1, :]
+            if greedy_tokens is None:
+                next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(token_logits)
+            else:
+                job.rng.randint(0, (1 << 32) - 1)
+                next_token = greedy_tokens[:, cur:cur + 1]
+                next_k_tokens = next_k_probs = next_prob = None
+
+            eos, sampled_token, rq = job.receive_sample(
+                token_logits,
+                next_token,
+                next_k_tokens,
+                next_k_probs,
+                next_prob,
+                results,
+            )
+
+            if len(job.sequences) == 1 and rq:
+                requeuing_jobs.append(job)
+                break
+            if eos:
+                completed_jobs.append(job)
+                break
+
+            cp_boundary = job.recurrent_state is not None and job.is_checkpoint_boundary()
+            if cp_boundary or not children[cur]:
+                break
+
+            tok_val = int(sampled_token.item())
+            matched_child = None
+            for v in children[cur]:
+                if tree.token_ids[v] == tok_val:
+                    matched_child = v
+                    break
+            if matched_child is None:
+                break
+
+            job.accepted_draft_tokens += 1
+            accepted_nodes.append(matched_child)
+            cur = matched_child
+            job.prepare_logit_mask()
+            job.prepare_sampling_past_ids()
+
+        accepted_draft = len(accepted_nodes) - 1
+        rejected_draft = max(0, draft_candidates - accepted_draft)
+        job.rejected_draft_tokens += rejected_draft
+        if completed_jobs:
+            for r_ in reversed(results):
+                if r_.get("eos") and r_["job"] is job:
+                    if "accepted_draft_tokens" in r_:
+                        r_["accepted_draft_tokens"] = job.accepted_draft_tokens
+                    if "rejected_draft_tokens" in r_:
+                        r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                    break
+
+        if self.record_draft_stats:
+            job.draft_stats.append((job.new_tokens, draft_candidates, accepted_draft))
+
+        # Commit ONLY the winning path into target KV/conv caches and advance recurrent state
+        committed_exports = self.model.commit_dspark_tree_path(
+            accepted_nodes, params, advance_state = True
+        )
+        p_cache_seqlens = params.get("cache_seqlens")
+        params = None
+
+        if self.dflash_draft:
+            self.draft_model.update_kv_from_target(
+                target_hidden = committed_exports,
+                cache = self.draft_cache,
+                lengths = [len(accepted_nodes)],
+                params = {
+                    "block_table": block_index,
+                    "cache_seqlens": p_cache_seqlens,
+                },
+            )
+
+        num_jobs = self.num_remaining_jobs()
+        for cjob in completed_jobs + requeuing_jobs:
+            if self.recurrent_cache is not None and cjob.recurrent_state is not None and len(cjob.sequences) == 1:
+                if cjob in requeuing_jobs:
+                    cjob.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+                else:
+                    cseq = cjob.sequences[0]
+                    if cseq.kv_position > 0 and cseq.kv_position % PAGE_SIZE == 0:
+                        if cjob.recurrent_state.position == cseq.kv_position:
+                            cjob.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            cjob.deallocate_pages()
+            self.active_jobs.remove(cjob)
+
+        for rjob in requeuing_jobs:
+            rq_job = rjob.prepare_for_requeue()
+            self.pending_jobs.insert(0, rq_job)
+
+        if num_jobs and not self.num_remaining_jobs():
+            self.on_queue_drained()
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+
+        # quantlab: native single-forward DSparkDraftTree verify + commit when drafted
+        dspark_tree = getattr(self, "_dspark_tree_round", None)
+        self._dspark_tree_round = None
+        if dspark_tree is not None and draft_tokens is None:
+            self._iterate_gen_dspark_tree(results, dspark_tree)
+            return
 
         # quantlab: draft distributions from this round's MTP drafting, used once
         spec_round = getattr(self, "quantlab_spec_round", None)
@@ -1276,12 +1539,21 @@ class Generator:
                 ].clone()
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
-        # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
-        # recurrent state.
+        # Stash page-aligned checkpoints before releasing so follow-up turns / requeued jobs can resume cleanly.
         num_jobs = self.num_remaining_jobs()
         for job in completed_jobs + requeuing_jobs:
-            if job in requeuing_jobs and self.recurrent_cache is not None:
-                job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            if self.recurrent_cache is not None and job.recurrent_state is not None and len(job.sequences) == 1:
+                if job in requeuing_jobs:
+                    job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+                else:
+                    seq = job.sequences[0]
+                    if seq.kv_position > 0 and seq.kv_position % PAGE_SIZE == 0:
+                        if job.recurrent_state.position > seq.kv_position:
+                            rw = job.recurrent_state.position - seq.kv_position
+                            if rw <= job.recurrent_state.rollback_capacity():
+                                job.recurrent_state.rewind(rw)
+                        if job.recurrent_state.position == seq.kv_position:
+                            job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
             job.deallocate_pages()
             self.active_jobs.remove(job)
 

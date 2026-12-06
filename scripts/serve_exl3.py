@@ -112,6 +112,10 @@ class Engine:
         extension = importlib.util.module_from_spec(spec)
         sys.modules['exllamav3_ext'] = extension
         spec.loader.exec_module(extension)
+        cur_pp = os.environ.get('PYTHONPATH', '')
+        os.environ['PYTHONPATH'] = os.pathsep.join(
+            [str(args.extension_dir), str(args.source_dir)] + ([cur_pp] if cur_pp else [])
+        )
         self.extension = extension
         _say('stage=extension ok=1')
         from quantlab.methods.exl3.optimizations import configure_native
@@ -158,13 +162,15 @@ class Engine:
             from quantlab.methods.exl3.vision import configure_vision
             self.vision_status = configure_vision(cfg, args.candidate, args.image_max_pixels)
         self._apply_cpu_moe(args, raw)
-        max_context = raw.get('text_config', raw).get('max_position_embeddings')
+        text_cfg = raw.get('text_config', raw)
+        max_context = text_cfg.get('max_position_embeddings') or text_cfg.get('model_max_length')
         if max_context is None or args.context > max_context:
             raise ValueError('Requested context exceeds or lacks model metadata limit')
         install(cfg, native_smallm=args.native_smallm, native_smallm_max_rows=args.native_smallm_max_rows,
                 native_attention=args.native_attention,
                 native_smallm_codebooks=native_options['smallm_codebooks'],
                 native_smallm_highbit=native_options['smallm_highbit_abi'] == 1,
+                native_smallm_k8=native_options.get('smallm_k8_abi') == 1,
                 native_packed_mid=native_options['packed_mid'],
                 native_packed_prefill=native_options['packed_prefill'])
         _say('stage=load model=1')
@@ -300,28 +306,36 @@ class Engine:
              f"load_seconds={time.monotonic()-self.t0:.2f} reserved_mib={mem['reserved_bytes'] / (1024 ** 2):.0f}")
 
     def _apply_cpu_moe(self, args, raw):
-        """Map --n-cpu-moe/--cpu-moe onto the vendored CPU-expert worker."""
+        """Map --n-cpu-moe/--cpu-moe/--moe-cpu-split onto the vendored CPU-expert worker."""
         count = getattr(args, 'n_cpu_moe', 0) or 0
         if getattr(args, 'cpu_moe', 'off') == 'all':
             count = 1 << 30  # covers every MoE layer without knowing the depth
+        split = getattr(args, 'moe_cpu_split', 0) or 0
         self.cpu_moe_layers = count
-        if not count:
+        if not count and not split:
             return
         text = raw.get('text_config', raw)
-        experts = text.get('num_experts', text.get('num_local_experts', 0)) or 0
+        experts = (
+            text.get('num_experts')
+            or text.get('num_local_experts')
+            or text.get('n_routed_experts')
+            or 0
+        )
         if not experts or not text.get('num_hidden_layers'):
             raise ValueError('CPU MoE offload requires a block-sparse MoE model')
         for symbol in ('exl3_moe_cpu_make_layer', 'exl3_moe_cpu_forward'):
             if not hasattr(self.extension, symbol):
                 raise ValueError(f'Extension lacks CPU MoE symbol: {symbol}')
         params = self.cfg.infer_params
-        params.moe_cpu_offload = min(count, 1 << 30)
+        if split:
+            params.moe_cpu_split = split
+        else:
+            params.moe_cpu_offload = min(count, 1 << 30)
         threads = getattr(args, 'moe_cpu_threads', None)
         if threads is not None:
             params.moe_cpu_threads = threads
-        self.record('cpu_moe', layers=params.moe_cpu_offload, threads=threads)
-        _say(f'stage=cpu-moe layers={params.moe_cpu_offload} threads={threads or "auto"} '
-             'note=first-N-layers-only')
+        self.record('cpu_moe', layers=params.moe_cpu_offload, split=split, threads=threads)
+        _say(f'stage=cpu-moe layers={params.moe_cpu_offload} split={split} threads={threads or "auto"}')
 
     def _warmup(self):
         """Compile and tune first-use GPU paths before ready=1, leaving no reusable state.
@@ -960,6 +974,8 @@ def parser():
                    help='Keep routed experts of the first N MoE layers on CPU (llama.cpp -ncmoe analogue)')
     p.add_argument('-cmoe', '--cpu-moe', nargs='?', const='all', choices=('off', 'all'), default='off',
                    help='Offload every MoE layer experts to CPU; not dynamic caching')
+    p.add_argument('--moe-cpu-split', dest='moe_cpu_split', type=int, default=0,
+                   help='Offload tail K routed experts per MoE layer to CPU (overlapped with GPU experts)')
     p.add_argument('--moe-cpu-threads', type=int, default=None, help='CPU MoE worker threads, 1-256')
     _resources().add_allocator_arg(p)
     _cache_precision().add_cache_precision_args(p)

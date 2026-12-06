@@ -190,7 +190,8 @@ inference measurements.
 
 | Flag | Available values | What to try or expect |
 | --- | --- | --- |
-| `--mtp` | Integers `0`-`8` | Start with `1`, `2`, `4`. Higher depth can help when drafts are accepted, but can also slow decoding. `0` disables MTP. |
+| `--mtp` | Integers `0`-`8` | Start with `1`, `2`, `4`. Higher depth can help when drafts are accepted, but can also slow decoding. `0` disables MTP. Use `--spec-type draft-dspark` for Inkling-2-Mini's DSpark drafter (defaults to 3, up to 7). |
+| `--moe-cpu-split` | Integers `0`-`1024` | Offload tail `K` routed experts per MoE layer onto the CPU worker (overlapped with GPU experts). Mutually exclusive with `-ncmoe` / `--cpu-moe`. |
 | `--draft-confidence` | Greater than `0`, less than `1` | Try `0.6` with positive MTP depth for adaptive drafting. Omit for fixed depth. Conflicts with GPU drafting and shortlists. |
 | `-b` / `--prefill-chunk` | `256`-`8192`, multiples of `256` | Compare `512`, `1024`, `2048`. Larger chunks use more temporary VRAM. `1024` is the measured balanced choice. |
 | `-c` / `--ctx-size` | At least `1024`, multiples of `256` | Examples: `8192`, `16384`, `32768`. Must fit model limits and available memory. Larger capacity does not inherently improve speed. |

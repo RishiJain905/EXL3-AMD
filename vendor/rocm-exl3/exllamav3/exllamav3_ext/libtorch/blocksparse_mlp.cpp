@@ -171,6 +171,8 @@ void BC_BlockSparseMLP::run_bszN_gr
         gelu_mul_gr(interm_g_n, interm_u_n, interm_a_n, act_limit, graph);
     else if (act_silu_oai)
         silu_oai_mul_gr(interm_g_n, interm_u_n, interm_a_n, act_limit, graph);
+    else if (act_silu_softcap)
+        silu_softcap_mul_gr(interm_g_n, interm_u_n, interm_a_n, act_limit, act_up_limit, graph);
     else if (act_relu2)
         relu2_mul_gr(interm_g_n, interm_u_n, interm_a_n, act_limit, graph);
 
@@ -421,7 +423,9 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     c10::optional<at::Tensor> _down_bias_ptrs,
     c10::optional<at::Tensor> _y_pad,
     c10::optional<at::Tensor> _out_trim,
-    bool _act_relu2
+    bool _act_relu2,
+    bool _act_silu_softcap,
+    float _act_up_limit
 ) :
         yh2                 (std::move(_yh2)),
         yh                  (std::move(_yh)),
@@ -460,9 +464,11 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         act_gelu            (_act_gelu),
         act_silu_oai        (_act_silu_oai),
         act_relu2           (_act_relu2),
+        act_silu_softcap    (_act_silu_softcap),
         shared_experts      (_shared_experts),
         shared_gate         (_shared_gate),
         act_limit           (_act_limit),
+        act_up_limit        (_act_up_limit),
         gates               (_gates),
         ups                 (_ups),
         downs               (_downs),
@@ -565,6 +571,8 @@ void BC_BlockSparseMLP::run_single_expert_gr
             gelu_mul_gr(gi, ui, ai, act_limit, graph);
         else if (act_silu_oai)
             silu_oai_mul_gr(gi, ui, ai, act_limit, graph);
+        else if (act_silu_softcap)
+            silu_softcap_mul_gr(gi, ui, ai, act_limit, act_up_limit, graph);
         else if (act_relu2)
             relu2_mul_gr(gi, ui, ai, act_limit, graph);
     }
@@ -686,6 +694,8 @@ void BC_BlockSparseMLP::run_single_expert_dq
         gelu_mul(interm1, interm2, interm_a, act_limit);
     else if (act_silu_oai)
         silu_oai_mul(interm1, interm2, interm_a, act_limit);
+    else if (act_silu_softcap)
+        silu_softcap_mul(interm1, interm2, interm_a, act_limit, act_up_limit);
     else if (act_relu2)
         relu2_mul(interm1, interm2, interm_a, act_limit);
 
