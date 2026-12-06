@@ -1,5 +1,52 @@
 # Release validation
 
+## Qwen4 Phase 1 PyTorch architecture: 2026-12-06
+
+Qwen4-35B-A3B in the engine as a PyTorch reference path (`architecture/qwen4.py`,
+`modules/arch_specific/qwen4.py`), unquantized: BF16 weights as fp16 linears, fp16
+activations inside fp32 hyper-connection streams. RX 7800 XT / gfx1101, WSL `EXL3-Runtime`,
+registered extension `inkling2-opt-v3` (unchanged). Branch `qwen4-port`.
+
+- **Tiny checkpoint** (`scripts/make_qwen4_tiny_checkpoint.py`, real key layout and head
+  sizes, QSA budget 16, split n-gram shards; `scripts/verify_qwen4_tiny_parity.py`):
+  single-layer replay against transformers' full model, worst layer p95 per-token error
+  1.2%, max 19% (one MoE routing near-tie); final mixer + lm_head 0.04%, same top-1 100%;
+  n-gram rows exact. Controls detected: silu GDN gate (p95 153%), rolled n-gram rows (45%).
+- **Real weights** (`scripts/verify_qwen4_real_parity.py`, BF16 checkpoint streamed layer by
+  layer, against the Phase 0 cache, 1,664 s): single-layer replay on the five short prompts,
+  every one of the 40 layers p95 ≤ 0.43% (layer 0; most 0.002–0.1%), max 2.4%. N-gram rows
+  exact on all six prompts. End to end, KLD(BF16 ‖ engine) / same top-1 on trained
+  (assistant) tokens: coding 0.0037 / 99.2%, math 0.0013 / 100%, tool_call 0.0117 / 100%,
+  systems 0.021 / 93.8%, multilingual 0.018 / 93.8%, long_code (3,996 tokens; answer past
+  the 2,051-token sparse boundary) 0.015 / 97.4%. Over all positions: 0.015–0.049 on the
+  short chat prompts, tool_call 0.23 and long_code 0.41, driven by the loss-masked
+  system/user/tool spans (their argmax is often a confident `<|endoftext|>`, where a small
+  shift costs many nats). These are the unquantized engine's floor for the Phase 2 KLD table.
+- **Cache** (`scripts/verify_qwen4_cache.py`, tiny checkpoint, 83 tokens crossing groups of
+  4, the QSA budget and an EOS): one-shot cached forward bit-identical to uncached; chunks of
+  5, 4 and 1 with each layer fed its uncached input stay at fp16 noise (per-layer p95 ≤ 1.2%,
+  PLE carry 3e-8, QSA layers ≤ 3.4e-4). Controls detected: PLE state dropped between chunks
+  (PLE p95 9%), QSA cache wiped (layers 3/7 p95 50%/34%).
+- **Engram reader** (`scripts/check_qwen4_engram_reader.py`): the engine's own GGUF parser and
+  IQ4_NL dequantizer are bit-identical to gguf-py on 4,100 rows of the runtime copy.
+- **Shared-code regression.** Changes are opt-in with the old default: `GatedRMSNorm`
+  `activation` (default silu; other gates use the torch path and build no BC), GDN builds its
+  fused BC paths only for a silu gate, `BlockSparseMLP` `fused_shared_gate` (default True).
+  Unit suite 908 OK (79 skipped), as before. Greedy generation, last commit vs working tree
+  (`scripts/check_generation_regression.py`, 127 tokens, f16 cache, persistent Triton
+  autotuning): Qwenseek-3.8-27B Mul1 identical in all four runs; Inkling-2-Mini A-Balanced
+  differs between two runs of the *old* code (process-to-process nondeterminism), and the
+  working tree matches the old code once autotuning has settled.
+- **Engine bug found:** `add_sigmoid_gate_proj` (fused shared-expert gate) is wrong on
+  gfx1101, 2–60% relative error by width, from a block reduction in which every lane writes
+  `shared[0]`. Used only by MoE blocks with a sigmoid shared-expert gate (Qwen3.5-MoE,
+  Qwen3-Next, Qwen4); Inkling2, Qwenseek 27B and MiMo do not reach it. Qwen4 uses the exact
+  unfused gate until the Phase 3 fix (`docs/QWEN4-PORT-SCOPE.md`).
+- Not validated: sparse-regime single-layer replay on real weights (the Phase 0 cache keeps
+  only 128 positions of `long_code`; covered by the tiny model's sparse replay and the real
+  end-to-end run); generation on the real model (unquantized it does not fit in VRAM;
+  Phase 2); speculative-decoding rollback for QSA/PLE (Phase 5); MTP, vision.
+
 ## Qwen4 Phase 0 BF16 reference: 2026-12-06
 
 Qwen4-35B-A3B, RX 7800 XT / gfx1101, WSL `EXL3-Runtime`, branch `qwen4-port`.

@@ -49,6 +49,7 @@ from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
 from .qwen3_vl_moe import Qwen3VLMoeModel
+from .qwen4 import Qwen4MoeModel
 from .seedoss import SeedOssModel
 from .smollm3 import SmolLM3Model
 from .solar_open_moe import SolarOpenMoeModel
@@ -117,6 +118,7 @@ ARCHITECTURES = {
         Qwen3NextModel,
         Qwen3VLModel,
         Qwen3VLMoeModel,
+        Qwen4MoeModel,
         SeedOssModel,
         SmolLM3Model,
         SolarOpenMoeModel,

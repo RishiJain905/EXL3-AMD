@@ -249,7 +249,21 @@ validator against the CPU reference.
 4. **MoE:** add softmax-renormalised routing to the fused routed decode,
    which accepts only `dots` and `sqrtsp` today. Optional; the grouped path
    already works.
-5. **PLE:**
+5. **Shared-expert gate fix (found 2026-12-06):** `add_sigmoid_proj_kernel_f`
+   (`exllamav3_ext/activation_kernels.cuh`) is wrong on gfx1101: 2% relative
+   error at width 128 and 40–60% at width 1024 and above (`scripts/check_sigmoid_gate_proj.py`).
+   The cause is `block_reduce_sum_broadcast_f` (`reduction.cuh`): `warp_reduce_sum_f`
+   leaves the total only in lane 0, but every lane of warp 0 writes its own
+   partial value to `shared[0]`, and which write wins is undefined. Only that kernel
+   uses the function; only MoE blocks with a sigmoid shared-expert gate call
+   the kernel (Qwen3.5-MoE, Qwen3-Next, Qwen4), in the BC graphs and in the
+   non-BC path at 32 tokens or fewer. Inkling2, Qwenseek 27B and MiMo do not
+   reach it. Fix: write `shared[0]` from lane 0 only, add a
+   `kernels/exl3/check_*` validator, rebuild and register the extension.
+   Until then Qwen4 passes `fused_shared_gate = False` to `BlockSparseMLP`
+   (opt-in; other models keep the fused path), which uses the separate gate
+   projection and the exact `add_sigmoid_gate` kernel.
+6. **PLE:**
    - hashing on the host;
    - row gather into pinned staging;
    - small GPU kernels for key/value/gate and the dilation-3 conv.

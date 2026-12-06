@@ -1,0 +1,893 @@
+"""Qwen4 (qwen4_moe) modules: gated-residual hyper-connections, PLE n-gram embedding, QSA attention.
+
+Phase 1 of docs/QWEN4-PORT-SCOPE.md: a PyTorch reference path inside the engine. Every
+formula mirrors transformers' `models/qwen4_moe/modeling_qwen4_moe.py` (git fbdb715c41); the
+spec with line references is docs/QWEN4-ARCHITECTURE.md. Native kernels come in Phase 3.
+
+The residual is carried as hc_count fp32 streams shaped (bsz, seq, hc_count, hidden), the
+same layout as DeepSeek-V4's ExpandStreams; transformers' flat (.., hc_count * hidden)
+residual is the stream-major flattening of it.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+from typing_extensions import override
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ...constants import PAGE_SIZE
+from ...model.config import Config
+from ...cache.fp16 import CacheLayer_fp16
+from ...util.tensor import get_for_device
+from ..module import Module
+from ..linear import Linear
+
+
+def _rms_1p(x: torch.Tensor, w1p: torch.Tensor, eps: float) -> torch.Tensor:
+    """Qwen4 RMSNorm over the last dim in fp32 with a precomputed (1 + w) multiplier."""
+    x = x.float()
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim = True) + eps) * w1p
+
+
+def _load_1p(config: Config, key: str, device) -> torch.Tensor:
+    w = config.stc.get_tensor(key, device, allow_bf16 = True, no_defer = True)
+    return (1.0 + w.float()).contiguous()
+
+
+# --------------------------------------------------------------------------------------------
+# Hyper-connections
+
+
+class Qwen4GatedResidual(Module):
+    """One gated-residual site (`Qwen4MoeTextGatedResidual`).
+
+    Read:   Xn = grouped RMSNorm(X) per stream with (1 + w)
+            G  = sigmoid(up(silu(down(Xn) / H)))            per channel, (b, s, H, D)
+            mixed = mean_s(G * Xn)                          (b, s, D), the block input
+            inj   = 2 * sigmoid(inject(Xn) / H)             (b, s, H)
+    Write:  X += inj[..., None] * block_out                 per stream
+
+    Duck-types TransformerBlock's hyperconnection hooks: mix() -> (inj, None, mixed) and
+    apply_(). With use_combine=False it is the final mixer: forward() returns `mixed`.
+    """
+
+    def __init__(
+        self,
+        config: Config | None,
+        key: str,
+        hc_count: int,
+        hidden_size: int,
+        hc_lowrank: int,
+        rms_norm_eps: float,
+        use_combine: bool = True,
+        qmap: str | None = None,
+        out_dtype: torch.dtype | None = torch.half,
+    ):
+        super().__init__(config, key, None)
+        self.module_name = "Qwen4GatedResidual"
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.hc_lowrank = hc_lowrank
+        self.rms_norm_eps = rms_norm_eps
+        self.use_combine = use_combine
+        self.out_dtype = out_dtype
+        width = hc_count * hidden_size
+
+        self.down = Linear(
+            config, f"{key}.input_mix_weight_down", width, hc_lowrank,
+            qmap = qmap, out_dtype = torch.float, trim_padded_out = True,
+        )
+        self.up = Linear(
+            config, f"{key}.input_mix_weight_up", hc_lowrank, width,
+            qmap = (qmap + ".up") if qmap else None, out_dtype = torch.float,
+        )
+        self.register_submodule(self.down)
+        self.register_submodule(self.up)
+        if use_combine:
+            self.inject = Linear(
+                config, f"{key}.block_inject_weight", width, hc_count,
+                qmap = qmap, out_dtype = torch.float, trim_padded_out = True,
+            )
+            self.register_submodule(self.inject)
+        else:
+            self.inject = None
+        self.norm_w = None
+
+    @override
+    def optimizer_targets(self):
+        first = [self.down.optimizer_targets()]
+        if self.inject is not None:
+            first.append(self.inject.optimizer_targets())
+        return [first, [self.up.optimizer_targets()]]
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        self.norm_w = _load_1p(self.config, f"{self.key}.hc_norm.weight", device) \
+            .view(self.hc_count, self.hidden_size)
+
+    @override
+    def unload(self):
+        super().unload()
+        self.norm_w = None
+
+    @override
+    def get_tensors(self):
+        return {f"{self.key}.hc_norm.weight": (self.norm_w.flatten() - 1.0).contiguous()}
+
+    def _read(self, x: torch.Tensor, params: dict):
+        H = self.hc_count
+        xn = _rms_1p(x, self.norm_w, self.rms_norm_eps)                   # (b, s, H, D) fp32
+        xn_h = xn.flatten(-2).half()
+        r = F.silu(self.down.forward(xn_h, params) / H)
+        g = torch.sigmoid(self.up.forward(r.half(), params)).view_as(xn)
+        mixed = (g * xn).mean(dim = -2)                                    # (b, s, D) fp32
+        return xn_h, mixed
+
+    def mix(self, x: torch.Tensor, params: dict):
+        xn_h, mixed = self._read(x, params)
+        inj = 2.0 * torch.sigmoid(self.inject.forward(xn_h, params) / self.hc_count)
+        return inj, None, mixed
+
+    def apply_(self, x: torch.Tensor, y: torch.Tensor, inj: torch.Tensor, _unused, params: dict):
+        # Not in place: conversion forwards the same stored input states twice
+        return x + inj.unsqueeze(-1) * y.float().unsqueeze(-2)
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        assert not self.use_combine, "A combining gated-residual site is driven by TransformerBlock"
+        # The MTP head consumes the 8192-wide pre-mixer residual of the last trunk layer
+        if params.get("qwen4_keep_premixer"):
+            params["qwen4_premixer"] = x
+        _, mixed = self._read(x, params)
+        return mixed.to(out_dtype or self.out_dtype)
+
+
+# --------------------------------------------------------------------------------------------
+# PLE n-gram rows
+
+
+class _BF16ShardRows:
+    """Rows of the BF16 n-gram table straight from the checkpoint's `shard_{i}` tensors (pread).
+
+    Used for parity against the BF16 reference; the runtime reads the engram instead."""
+
+    def __init__(self, directory: str, shard_prefix: str):
+        files = [os.path.join(directory, f) for f in os.listdir(directory) if f.endswith(".safetensors")]
+        found = {}
+        for path in files:
+            with open(path, "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                header = json.loads(fh.read(n))
+            for name, info in header.items():
+                if name.startswith(shard_prefix) and name.endswith(".weight"):
+                    idx = int(name[len(shard_prefix):].split(".")[0])
+                    assert info["dtype"] == "BF16", f"{name}: expected BF16, got {info['dtype']}"
+                    found[idx] = (path, 8 + n + info["data_offsets"][0], info["shape"])
+        assert found and sorted(found) == list(range(len(found))), f"n-gram shards missing under {shard_prefix}"
+        self.parts = [found[i] for i in range(len(found))]
+        self.dim = self.parts[0][2][1]
+        self.starts = np.cumsum([0] + [p[2][0] for p in self.parts])
+        self.rows = int(self.starts[-1])
+        self._fds = {}
+
+    def gather(self, rows: np.ndarray) -> torch.Tensor:
+        out = np.empty((len(rows), self.dim), dtype = np.uint16)
+        row_bytes = self.dim * 2
+        part = np.searchsorted(self.starts, rows, side = "right") - 1
+        for i in np.argsort(rows, kind = "stable"):
+            path, base, _ = self.parts[part[i]]
+            fd = self._fds.get(path)
+            if fd is None:
+                fd = self._fds[path] = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            off = base + int(rows[i] - self.starts[part[i]]) * row_bytes
+            out[i] = np.frombuffer(os.pread(fd, row_bytes, off), dtype = np.uint16)
+        return torch.from_numpy(out).view(torch.bfloat16).float()
+
+    def close(self):
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds = {}
+
+
+_IQ4NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype = np.float32)
+_GGUF_IQ4_NL = 20  # ggml_type
+
+
+class _EngramRows:
+    """Rows of an IQ4_NL engram GGUF (Unsloth `*-engram-IQ4_NL.gguf_file`): one 2-D tensor of
+    n_rows x dim, 32-element blocks of (fp16 scale, 16 bytes of 4-bit indices), memory-mapped.
+    Keep the file on a local filesystem (not /mnt/*): every token reads scattered rows."""
+
+    def __init__(self, path: str):
+        self.path = path
+        with open(path, "rb") as fh:
+            name, shape, ggml_type, data_offset = _read_gguf_single_tensor(fh)
+        assert ggml_type == _GGUF_IQ4_NL, f"{path}: tensor {name} is ggml type {ggml_type}, expected IQ4_NL"
+        self.dim, self.rows = int(shape[0]), int(shape[1])
+        assert self.dim % 32 == 0
+        self.row_bytes = self.dim // 32 * 18
+        self.data = np.memmap(path, dtype = np.uint8, mode = "r", offset = data_offset,
+                              shape = (self.rows, self.row_bytes))
+
+    def gather(self, rows: np.ndarray) -> torch.Tensor:
+        raw = np.asarray(self.data[rows]).reshape(len(rows), self.dim // 32, 18)
+        d = raw[..., :2].copy().view(np.float16).astype(np.float32)          # (n, blocks, 1)
+        qs = raw[..., 2:]
+        lo = _IQ4NL_VALUES[qs & 0x0F]
+        hi = _IQ4NL_VALUES[qs >> 4]
+        vals = np.concatenate([lo, hi], axis = -1) * d                         # (n, blocks, 32)
+        return torch.from_numpy(vals.reshape(len(rows), self.dim))
+
+    def close(self):
+        self.data = None
+
+
+def _read_gguf_single_tensor(fh):
+    """Minimal GGUF v2/v3 reader: skip the metadata, return (name, shape, type, data offset) of
+    the only tensor. Engram files hold exactly one."""
+
+    def u32(): return struct.unpack("<I", fh.read(4))[0]
+    def u64(): return struct.unpack("<Q", fh.read(8))[0]
+    def string(): return fh.read(u64()).decode("utf-8")
+
+    scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def skip(vtype):
+        if vtype in scalar:
+            fh.read(scalar[vtype])
+        elif vtype == 8:
+            string()
+        elif vtype == 9:
+            etype, n = u32(), u64()
+            for _ in range(n):
+                skip(etype)
+        else:
+            raise ValueError(f"GGUF: unknown value type {vtype}")
+
+    assert fh.read(4) == b"GGUF", "not a GGUF file"
+    version = u32()
+    assert version in (2, 3), f"GGUF version {version} not supported"
+    n_tensors, n_kv = u64(), u64()
+    alignment = 32
+    for _ in range(n_kv):
+        key = string()
+        vtype = u32()
+        if key == "general.alignment" and vtype == 4:
+            alignment = u32()
+        else:
+            skip(vtype)
+    assert n_tensors == 1, f"engram GGUF should hold one tensor, found {n_tensors}"
+    name = string()
+    shape = [u64() for _ in range(u32())]
+    ggml_type = u32()
+    rel = u64()
+    pos = fh.tell()
+    data_start = (pos + alignment - 1) // alignment * alignment
+    return name, shape, ggml_type, data_start + rel
+
+
+# --------------------------------------------------------------------------------------------
+# PLE
+
+
+_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix64(v: int) -> int:
+    v = (v + _SPLITMIX_GAMMA) & _MASK64
+    v = ((v ^ (v >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    v = ((v ^ (v >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (v ^ (v >> 31)) & _MASK64
+
+
+def ngram_multipliers(vocab_size: int, ngram_size: int, ple_layer_index: int, seed: int) -> list[int]:
+    half_bound = max(1, (((1 << 63) - 1) // max(vocab_size, 1)) // 2)
+    base_seed = seed + 10007 * ple_layer_index
+    return [2 * (_splitmix64((base_seed + _SPLITMIX_GAMMA * (i + 1)) & _MASK64) % half_bound) + 1
+            for i in range(ngram_size)]
+
+
+def _is_prime(v: int) -> bool:
+    if v < 2:
+        return False
+    if v % 2 == 0:
+        return v == 2
+    return all(v % d for d in range(3, math.isqrt(v) + 1, 2))
+
+
+def ngram_head_sizes(base: int, ple_layer_index: int, num_heads: int) -> list[int]:
+    """Head i of PLE layer L uses the (L * num_heads + i + 1)-th prime after base - 1."""
+    sizes, prime, count = [], base - 1, 0
+    target = (ple_layer_index + 1) * num_heads
+    while count < target:
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+        count += 1
+        if count > ple_layer_index * num_heads:
+            sizes.append(prime)
+    return sizes
+
+
+class Qwen4NgramHash:
+    """Token ids -> n-gram table rows (`Qwen4MoeTextNGramEmbedding.forward`), on the CPU.
+
+    For each position t and n in 2..ngram_size: mixed = XOR_{j<n} tok[t-j] * m_j, where a
+    token before the start of its EOS-delimited segment (or before the sequence) reads as EOS;
+    row = mixed mod size_h + offset_h for the heads_per_ngram heads of that n."""
+
+    def __init__(self, vocab_size: int, ngram_size: int, heads_per_ngram: int, base: int,
+                 ple_layer_index: int, seed: int, eos: int):
+        self.ngram_size = ngram_size
+        self.heads_per_ngram = heads_per_ngram
+        self.eos = eos
+        self.num_heads = (ngram_size - 1) * heads_per_ngram
+        self.mult = torch.tensor(ngram_multipliers(vocab_size, ngram_size, ple_layer_index, seed), dtype = torch.long)
+        sizes = ngram_head_sizes(base, ple_layer_index, self.num_heads)
+        self.sizes = torch.tensor(sizes, dtype = torch.long)
+        self.offsets = torch.tensor(np.cumsum([0] + sizes[:-1]), dtype = torch.long)
+        self.total_rows = int(sum(sizes))
+
+    def shifted(self, ids: torch.Tensor, history: torch.Tensor) -> list[torch.Tensor]:
+        """ids (b, s) after `history` (b, ngram_size - 1) previous tokens (EOS at sequence start).
+        Returns tok[t - j] for j = 0..ngram_size-1, EOS outside the token's segment."""
+        hist = torch.cat([history, ids], dim = 1)
+        b, n = hist.shape
+        pos = torch.arange(n)
+        eos_pos = torch.where(hist == self.eos, pos, -1)
+        prev_incl = torch.cummax(eos_pos, dim = 1).values
+        prev = torch.cat([torch.full((b, 1), -1, dtype = torch.long), prev_incl[:, :-1]], dim = 1)
+        in_seg = pos.unsqueeze(0) - (prev + 1)
+        out = []
+        for j in range(self.ngram_size):
+            src = (pos - j).clamp_min(0).unsqueeze(0).expand(b, -1)
+            shifted = hist.gather(1, src)
+            valid = (in_seg >= j) & (pos - j >= 0).unsqueeze(0)
+            out.append(torch.where(valid, shifted, torch.full_like(shifted, self.eos))[:, history.shape[1]:])
+        return out
+
+    def rows(self, ids: torch.Tensor, history: torch.Tensor | None = None) -> torch.Tensor:
+        """(b, s) token ids -> (b, s, num_heads) int64 rows."""
+        ids = ids.long().cpu()
+        if history is None:
+            history = torch.full((ids.shape[0], self.ngram_size - 1), self.eos, dtype = torch.long)
+        sh = self.shifted(ids, history.long().cpu())
+        blocks = []
+        for n in range(2, self.ngram_size + 1):
+            mixed = sh[0] * self.mult[0]
+            for j in range(1, n):
+                mixed = torch.bitwise_xor(mixed, sh[j] * self.mult[j])
+            h0 = (n - 2) * self.heads_per_ngram
+            sizes = self.sizes[h0:h0 + self.heads_per_ngram]
+            offs = self.offsets[h0:h0 + self.heads_per_ngram]
+            blocks.append(torch.remainder(mixed.unsqueeze(-1), sizes) + offs)
+        return torch.cat(blocks, dim = -1)
+
+
+class Qwen4PLELayerState:
+    """Per-slot PLE state: the last ngram_size - 1 token ids (CPU, for the hash) and the last
+    (conv_kernel - 1) * dilation rows of the normalized gated value (device, for the conv).
+    Lives under GDNState next to the GDN layer states; rollback (speculative decoding) is
+    not implemented yet."""
+
+    def __init__(self, module: "Qwen4PLEStateSlot", max_batch_size: int, max_history: int, cache_id: int):
+        self.module = module
+        self.max_batch_size = max_batch_size
+        self.max_history = max_history
+        self.cache_id = cache_id
+        ple = module.ple
+        self.tokens = torch.full((max_batch_size, ple.hash.ngram_size - 1), ple.hash.eos, dtype = torch.long)
+        self.conv_len = (ple.conv_kernel_size - 1) * ple.dilation
+        self.width = ple.hc_count * ple.hidden_size
+        self.conv = None
+        self.device = None
+
+    def get_checkpoint_size(self):
+        return self.conv_len * self.width * 4 + self.tokens.shape[1] * 8
+
+    def storage_size(self):
+        return self.max_batch_size * self.get_checkpoint_size()
+
+    def alloc(self, device):
+        self.device = device
+        self.conv = torch.zeros((self.max_batch_size, self.conv_len, self.width), dtype = torch.float, device = device)
+        self.tokens.fill_(self.module.ple.hash.eos)
+
+    def free(self):
+        self.conv = None
+        self.device = None
+
+    def clear(self, idx: int):
+        self.tokens[idx].fill_(self.module.ple.hash.eos)
+        if self.conv is not None:
+            self.conv[idx].zero_()
+
+    def rewind(self, slot: int, last_history: int, num_tokens: int):
+        if num_tokens:
+            raise NotImplementedError("Qwen4 PLE state rollback (speculative decoding) is not implemented yet")
+
+    def stash(self, slot, position: int = 0):
+        return self.tokens[slot].clone(), self.conv[slot].cpu()
+
+    def unstash(self, slot, stashed, position: int = 0):
+        t, c = stashed
+        self.tokens[slot].copy_(t)
+        self.conv[slot].copy_(c)
+
+    def tp_export(self, plan):
+        raise NotImplementedError("Qwen4 PLE: tensor parallelism is not supported")
+
+
+class Qwen4PLEStateSlot(Module):
+    """Holds the PLE's recurrent cache registration. A separate child with its own layer index
+    (1000 + the decoder layer it precedes) keeps the PLE state from colliding with that
+    layer's GDN state in the cache's (layer_idx, instance) map."""
+
+    def __init__(self, config: Config, ple: "Qwen4PLE", layer_idx: int):
+        super().__init__(config, f"{ple.key}.__state", None)
+        self.ple = ple
+        self.layer_idx = 1000 + layer_idx
+        self.caps.update({"recurrent_cache": True})
+        self.layer_state_cls = Qwen4PLELayerState
+        self.recurrent_layers = []
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    @override
+    def load(self, device, **kwargs):
+        self.device = device
+        for rl in self.recurrent_layers:
+            rl.alloc(device)
+
+    @override
+    def unload(self):
+        for rl in self.recurrent_layers:
+            rl.free()
+        self.device = None
+
+    @override
+    def get_compile_sizes(self, stc):
+        return []
+
+    @override
+    def get_compile_tensors(self, stc):
+        return {}
+
+    @override
+    def forward(self, x, params, out_dtype = None):
+        raise RuntimeError("Qwen4PLEStateSlot is not a forward module")
+
+
+class Qwen4PLE(Module):
+    """Per-layer n-gram embedding added to the residual before one decoder layer (`Qwen4MoeTextPLELayer`).
+
+    E = concat_h(table[row_h])                                (b, s, ple_embed_dim)
+    K = norm_key(key_proj(E)) per stream; V = value_proj(E); Q = norm_query(X) per stream
+    gate = sqrt|K.Q / sqrt(D)| * sign;   GV = sigmoid(gate) * V    (b, s, H, D)
+    X += GV + silu(causal depthwise conv(norm_conv(GV)), kernel K, dilation ngram_size)
+
+    Rows come from the engram GGUF when `engram_path` is set, otherwise from the checkpoint's
+    BF16 `shard_{i}` tensors (parity runs). With recurrent state (generation) the last
+    ngram_size - 1 tokens and the conv window carry across forwards (Qwen4PLELayerState);
+    speculative-decoding rollback is not implemented yet.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        key: str,
+        hc_count: int,
+        hidden_size: int,
+        ple_embed_dim: int,
+        conv_kernel_size: int,
+        ngram_hash: Qwen4NgramHash,
+        rms_norm_eps: float,
+        target_layer_idx: int,
+        engram_path: str | None = None,
+        qmap: str | None = None,
+    ):
+        super().__init__(config, key, None)
+        self.module_name = "Qwen4PLE"
+        self.target_layer_idx = target_layer_idx
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.ple_embed_dim = ple_embed_dim
+        self.conv_kernel_size = conv_kernel_size
+        self.dilation = ngram_hash.ngram_size
+        self.hash = ngram_hash
+        self.rms_norm_eps = rms_norm_eps
+        self.engram_path = engram_path
+        self.shard_prefix = f"{key}.ple_embedding.ngram_embedding.shard_"
+        width = hc_count * hidden_size
+
+        self.key_proj = Linear(config, f"{key}.key_proj", ple_embed_dim, width, qmap = qmap, out_dtype = torch.float)
+        self.value_proj = Linear(config, f"{key}.value_proj", ple_embed_dim, hidden_size, qmap = qmap, out_dtype = torch.float)
+        self.register_submodule(self.key_proj)
+        self.register_submodule(self.value_proj)
+        self.state_slot = Qwen4PLEStateSlot(config, self, target_layer_idx)
+        self.register_submodule(self.state_slot)
+        self.norm_key = self.norm_query = self.norm_conv = None
+        self.conv_w = None
+        self.row_source = None
+        self.last_rows = None  # (b, s, heads) of the last forward, for parity checks
+
+    @override
+    def optimizer_targets(self):
+        return [[self.key_proj.optimizer_targets(), self.value_proj.optimizer_targets()]]
+
+    def _open_rows(self):
+        if self.engram_path:
+            src = _EngramRows(self.engram_path)
+        else:
+            src = _BF16ShardRows(self.config.directory, self.shard_prefix)
+        head_dim = self.ple_embed_dim // self.hash.num_heads
+        assert src.dim == head_dim, f"n-gram rows are {src.dim} wide, expected {head_dim}"
+        assert src.rows >= self.hash.total_rows, f"n-gram table has {src.rows} rows, hash needs {self.hash.total_rows}"
+        return src
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        D = self.hidden_size
+        self.norm_key = _load_1p(self.config, f"{self.key}.norm_key.weight", device).view(self.hc_count, D)
+        self.norm_query = _load_1p(self.config, f"{self.key}.norm_query.weight", device).view(self.hc_count, D)
+        self.norm_conv = _load_1p(self.config, f"{self.key}.norm_conv.weight", device).view(self.hc_count, D)
+        w = self.config.stc.get_tensor(f"{self.key}.conv1d.weight", device, allow_bf16 = True, no_defer = True)
+        self.conv_w = w.float().view(self.hc_count * D, self.conv_kernel_size).contiguous()
+        self.row_source = self._open_rows()
+
+    @override
+    def unload(self):
+        super().unload()
+        if self.row_source is not None:
+            self.row_source.close()
+        self.row_source = None
+        self.norm_key = self.norm_query = self.norm_conv = self.conv_w = None
+
+    @override
+    def get_tensors(self):
+        return {
+            f"{self.key}.norm_key.weight": (self.norm_key.flatten() - 1.0).contiguous(),
+            f"{self.key}.norm_query.weight": (self.norm_query.flatten() - 1.0).contiguous(),
+            f"{self.key}.norm_conv.weight": (self.norm_conv.flatten() - 1.0).contiguous(),
+            f"{self.key}.conv1d.weight": self.conv_w.view(-1, 1, self.conv_kernel_size).contiguous(),
+        }
+
+    # The n-gram shards (tens of GB in the real model) live under this module's key prefix but
+    # are never compiled into the EXL3 model: the runtime reads the engram file instead.
+    def _owned(self, stc):
+        return [k for k in stc.list_tensors(self.key) if not k.startswith(self.shard_prefix)]
+
+    @override
+    def get_compile_sizes(self, stc):
+        return [stc.get_tensor_size(k) for k in self._owned(stc)]
+
+    @override
+    def get_compile_tensors(self, stc):
+        return {k: stc.get_tensor(k, allow_bf16 = True) for k in self._owned(stc)}
+
+    def embeddings(self, ids: torch.Tensor, history: torch.Tensor | None = None) -> torch.Tensor:
+        rows = self.hash.rows(ids, history)                          # (b, s, heads)
+        self.last_rows = rows
+        flat = rows.flatten().numpy()
+        uniq, inv = np.unique(flat, return_inverse = True)
+        table = self.row_source.gather(uniq)                         # (u, head_dim) fp32
+        e = table[torch.from_numpy(inv)].view(*rows.shape[:2], -1)   # (b, s, ple_embed_dim)
+        return e
+
+    def _state(self, params: dict):
+        """(layer state, slot list) when the forward carries recurrent state, else (None, None)."""
+        rsg = params.get("recurrent_states")
+        if not rsg:
+            return None, None
+        inst = (self.state_slot.layer_idx, params.get("layer_instance", 0))
+        return rsg[0].cache.get_recurrent_layer(inst), [r.slot for r in rsg]
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        b, s, H, D = x.shape
+        ids = params.get("input_ids")
+        if ids is None:
+            assert params.get("autosplit_measure"), "Qwen4PLE needs params['input_ids'] (Model.prepare_inputs)"
+            ids = torch.zeros((b, s), dtype = torch.long)
+        assert ids.shape == (b, s), "PLE needs the token ids of exactly this forward"
+        if params.get("recurrent_history"):
+            raise NotImplementedError("Qwen4PLE: speculative-decoding history is not implemented yet")
+        state, slots = self._state(params)
+        history = state.tokens[slots] if state is not None else None
+        e = self.embeddings(ids, history).to(x.device).half()
+        k = _rms_1p(self.key_proj.forward(e, params).view(b, s, H, D), self.norm_key, self.rms_norm_eps)
+        v = self.value_proj.forward(e, params)                                     # (b, s, D) fp32
+        q = _rms_1p(x, self.norm_query, self.rms_norm_eps)
+        gate = (k * q).sum(dim = -1, keepdim = True) / math.sqrt(D)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gv = torch.sigmoid(gate) * v.unsqueeze(-2)                                 # (b, s, H, D)
+        gvn = _rms_1p(gv, self.norm_conv, self.rms_norm_eps).flatten(-2)           # (b, s, H*D)
+        pad = (self.conv_kernel_size - 1) * self.dilation
+        # Causal dilated conv over [previous `pad` rows | this chunk]; zeros before the sequence
+        prev = state.conv[slots] if state is not None else gvn.new_zeros((b, pad, H * D))
+        window = torch.cat([prev, gvn], dim = 1)
+        conv = F.conv1d(
+            window.transpose(1, 2),
+            self.conv_w.unsqueeze(1),
+            groups = H * D,
+            dilation = self.dilation,
+        ).transpose(1, 2)
+        if state is not None:
+            state.conv[slots] = window[:, -pad:]
+            hist = torch.cat([history, ids.long().cpu()], dim = 1)
+            state.tokens[slots] = hist[:, -state.tokens.shape[1]:]
+        return x + (gv.flatten(-2) + F.silu(conv)).view(b, s, H, D)
+
+
+# --------------------------------------------------------------------------------------------
+# QSA attention
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim = -1)
+    return torch.cat((-x2, x1), dim = -1)
+
+
+def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Partial NeoX RoPE on the first cos.shape[-1] dims. x (.., seq, heads, dim); cos (.., seq, rot)."""
+    rot = cos.shape[-1]
+    cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    xr, xp = x[..., :rot], x[..., rot:]
+    return torch.cat([xr * cos + _rotate_half(xr) * sin, xp], dim = -1)
+
+
+class Qwen4QSACacheLayer(CacheLayer_fp16):
+    """Paged fp16 K/V (as CacheLayer_fp16) plus a per-token plane of the raw (un-normed,
+    un-roped) indexer key in fp32, from which complete groups are pooled each forward."""
+
+    def __init__(self, config, attention, cache_id: int, max_num_tokens: int):
+        super().__init__(config, attention, cache_id, max_num_tokens)
+        self.shape_i = (max_num_tokens // PAGE_SIZE, PAGE_SIZE, attention.index_head_dim) if attention else None
+        self.k_idx = None
+
+    @override
+    def alloc(self, device: torch.device):
+        super().alloc(device)
+        self.k_idx = torch.zeros(self.shape_i, dtype = torch.float, device = device) if self.shape_i else None
+
+    @override
+    def free(self):
+        super().free()
+        self.k_idx = None
+
+    @override
+    def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
+        super().copy_page(source, from_page, to_page, num_tokens)
+        self.k_idx[to_page, :num_tokens].copy_(source.k_idx[from_page, :num_tokens], non_blocking = True)
+
+    @override
+    def get_tensors(self):
+        return [self.k, self.v, self.k_idx]
+
+    @override
+    def storage_size(self):
+        return super().storage_size() + int(np.prod(self.shape_i)) * 4
+
+    @override
+    def tp_export(self, plan):
+        raise NotImplementedError("Qwen4 QSA cache: tensor parallelism is not supported")
+
+
+class Qwen4QSA(Module):
+    """QSA: gated-query GQA attention restricted to indexer-selected tokens (`Qwen4MoeTextAttention`).
+
+    Indexer: keys mean-pooled over complete groups of `compress_ratio` tokens, k_layernorm, RoPE at
+    the group's first position; per query, score_g = sum_h relu(q_h . k_g) / sqrt(d_idx) over its
+    complete groups; the top budget/compress_ratio groups plus the unfinished tail group are
+    attended. Below budget + compress_ratio tokens every earlier token is selected (dense).
+
+    Torch path (Phase 1), uncached or over the paged cache (Qwen4QSACacheLayer: fp16 K/V plus
+    the raw indexer key per token); both paths share one implementation, past tokens coming
+    from the cache or being absent. Text-only positions: the M-RoPE sections collapse to plain
+    RoPE because the temporal/height/width position ids are equal.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        key: str,
+        layer_idx: int,
+        hidden_size: int,
+        head_dim: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        rope_theta: float,
+        partial_rotary_factor: float,
+        index_n_heads: int,
+        index_head_dim: int,
+        index_budget: int,
+        compress_ratio: int,
+        rms_norm_eps: float,
+        qmap: str | None = None,
+        out_dtype: torch.dtype | None = torch.float,
+    ):
+        super().__init__(config, key, None)
+        self.module_name = "Qwen4QSA"
+        self.layer_idx = layer_idx
+        self.hidden_size = hidden_size
+        self.head_dim = head_dim
+        self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
+        self.rope_theta = rope_theta
+        self.rot_dim = int(head_dim * partial_rotary_factor)
+        self.index_n_heads = index_n_heads
+        self.index_head_dim = index_head_dim
+        self.index_budget = index_budget
+        self.compress_ratio = compress_ratio
+        self.rms_norm_eps = rms_norm_eps
+        self.out_dtype = out_dtype
+
+        self.q_proj = Linear(config, f"{key}.q_proj", hidden_size, 2 * num_q_heads * head_dim,
+                             qmap = qmap + ".input" if qmap else None, out_dtype = torch.float)
+        self.k_proj = Linear(config, f"{key}.k_proj", hidden_size, num_kv_heads * head_dim,
+                             qmap = qmap + ".input" if qmap else None, out_dtype = torch.float)
+        self.v_proj = Linear(config, f"{key}.v_proj", hidden_size, num_kv_heads * head_dim,
+                             qmap = qmap + ".input" if qmap else None, out_dtype = torch.float)
+        self.o_proj = Linear(config, f"{key}.o_proj", num_q_heads * head_dim, hidden_size,
+                             qmap = qmap + ".output" if qmap else None, out_dtype = out_dtype)
+        # Indexer projection stays unquantized (scope: routers, indexer and PLE projections FP16)
+        self.index_qk_proj = Linear(config, f"{key}.indexer.index_qk_proj", hidden_size,
+                                    (index_n_heads + 1) * index_head_dim, qmap = None, out_dtype = torch.float)
+        for m in (self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.index_qk_proj):
+            self.register_submodule(m)
+        self.q_norm = self.k_norm = self.idx_q_norm = self.idx_k_norm = None
+        self.inv_freq = None
+        self.last_selection = None  # per sequence (s, N) bool of the last forward, for parity checks
+        self.caps.update({"kv_cache": True})
+        self.cache_layers = []
+
+    @override
+    def optimizer_targets(self):
+        return [[self.q_proj.optimizer_targets(), self.k_proj.optimizer_targets(), self.v_proj.optimizer_targets()],
+                [self.o_proj.optimizer_targets()]]
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        self.q_norm = _load_1p(self.config, f"{self.key}.q_norm.weight", device)
+        self.k_norm = _load_1p(self.config, f"{self.key}.k_norm.weight", device)
+        self.idx_q_norm = _load_1p(self.config, f"{self.key}.indexer.q_layernorm.weight", device)
+        self.idx_k_norm = _load_1p(self.config, f"{self.key}.indexer.k_layernorm.weight", device)
+        self.inv_freq = 1.0 / (self.rope_theta ** (
+            torch.arange(0, self.rot_dim, 2, dtype = torch.float, device = device) / self.rot_dim))
+        for cl in self.cache_layers:
+            cl.alloc(device)
+
+    @override
+    def unload(self):
+        super().unload()
+        for cl in self.cache_layers:
+            cl.free()
+        self.q_norm = self.k_norm = self.idx_q_norm = self.idx_k_norm = self.inv_freq = None
+
+    @override
+    def get_tensors(self):
+        return {
+            f"{self.key}.q_norm.weight": (self.q_norm - 1.0).contiguous(),
+            f"{self.key}.k_norm.weight": (self.k_norm - 1.0).contiguous(),
+            f"{self.key}.indexer.q_layernorm.weight": (self.idx_q_norm - 1.0).contiguous(),
+            f"{self.key}.indexer.k_layernorm.weight": (self.idx_k_norm - 1.0).contiguous(),
+        }
+
+    def _cos_sin(self, positions: torch.Tensor):
+        freqs = positions.float().unsqueeze(-1) * self.inv_freq
+        emb = torch.cat([freqs, freqs], dim = -1)
+        return emb.cos(), emb.sin()
+
+    def selection(self, q_idx: torch.Tensor, k_raw: torch.Tensor, qpos: torch.Tensor) -> torch.Tensor:
+        """Tokens each query attends.
+
+        q_idx: (s, nI, dI) normed + roped indexer queries at absolute positions qpos (s,);
+        k_raw: (N, dI) raw indexer keys of the sequence's tokens 0..N-1 (N > max(qpos)).
+        Returns (s, N) bool."""
+        g, dI = self.compress_ratio, self.index_head_dim
+        N = k_raw.shape[0]
+        dev = k_raw.device
+        kpos = torch.arange(N, device = dev)
+        causal = kpos.view(1, -1) <= qpos.view(-1, 1)
+        if N <= self.index_budget:
+            return causal
+        # Candidates are ceil(N / g) groups, the unfinished last one included and always masked,
+        # matching transformers' score shape so topk breaks ties the same way
+        n_cand = (N + g - 1) // g
+        pooled = F.pad(k_raw.float(), (0, 0, 0, n_cand * g - N)).view(n_cand, g, dI).mean(dim = 1)
+        pooled = _rms_1p(pooled, self.idx_k_norm, self.rms_norm_eps)
+        gc, gs = self._cos_sin(torch.arange(n_cand, device = dev) * g)          # RoPE at group start
+        pooled = _rope(pooled.unsqueeze(-2), gc, gs).squeeze(-2)                 # (G, dI)
+        scores = torch.einsum("shd,gd->shg", q_idx.float(), pooled.float()).relu().sum(dim = 1) / math.sqrt(dI)
+        complete = (qpos + 1) // g                                               # groups visible to each query
+        gidx = torch.arange(n_cand, device = dev)
+        scores = scores.masked_fill(gidx.view(1, -1) >= complete.view(-1, 1), float("-inf"))
+        k_sel = min(self.index_budget // g, n_cand)
+        top_s, top_i = scores.topk(k_sel, dim = -1)                              # (s, k)
+        chosen = torch.zeros(qpos.shape[0], n_cand, dtype = torch.bool, device = dev)
+        chosen.scatter_(-1, top_i, top_s > float("-inf"))
+        sel = chosen[:, kpos // g]
+        tail = (kpos.view(1, -1) >= (complete * g).view(-1, 1)) & causal         # unfinished group
+        return (sel & causal) | tail
+
+    # ---- cache
+
+    def cache_layer_type(self, requested_type, requested_kwargs):
+        # K/V plus the raw indexer-key plane, fp16/fp32; quantized KV for this layer is later work
+        return Qwen4QSACacheLayer, {}
+
+    def _cache_layer(self, params: dict):
+        cache = params.get("cache")
+        if cache is None:
+            return None
+        return cache.layers[self.layer_idx, params.get("layer_instance") or 0]
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        b, s, _ = x.shape
+        hd, nq, nkv = self.head_dim, self.num_q_heads, self.num_kv_heads
+        dI, nI = self.index_head_dim, self.index_n_heads
+        layer = self._cache_layer(params)
+        if layer is not None:
+            block_table = get_for_device(params, "block_table", self.device)
+            past = get_for_device(params, "cache_seqlens", self.device).tolist()
+        else:
+            past = [int(params.get("position", 0))] * b
+            assert past[0] == 0 or b == 1, "uncached Qwen4QSA with an offset expects one sequence"
+
+        qg = self.q_proj.forward(x, params).view(b, s, nq, 2 * hd)
+        q, gate = qg[..., :hd], qg[..., hd:].reshape(b, s, nq * hd)
+        q = _rms_1p(q, self.q_norm, self.rms_norm_eps)
+        k = _rms_1p(self.k_proj.forward(x, params).view(b, s, nkv, hd), self.k_norm, self.rms_norm_eps)
+        v = self.v_proj.forward(x, params).view(b, s, nkv, hd)
+        qk = self.index_qk_proj.forward(x, params)
+        q_idx = _rms_1p(qk[..., :nI * dI].view(b, s, nI, dI), self.idx_q_norm, self.rms_norm_eps)
+        k_idx = qk[..., nI * dI:].float()                                         # (b, s, dI) raw
+
+        outs, selections = [], []
+        rep = nq // nkv
+        for bi in range(b):
+            p0 = past[bi]
+            qpos = torch.arange(p0, p0 + s, device = x.device)
+            cos, sin = self._cos_sin(qpos)
+            qb, kb = _rope(q[bi], cos, sin), _rope(k[bi], cos, sin)               # (s, h, hd)
+            # K/V are kept in fp16, as the cache stores them, on both paths
+            kb, vb = kb.half(), v[bi].half()
+            qib = _rope(q_idx[bi], cos, sin)
+            if layer is not None:
+                tok = torch.arange(p0, p0 + s, device = x.device)
+                pages = block_table[bi, tok // PAGE_SIZE].long()
+                offs = tok % PAGE_SIZE
+                layer.k[pages, offs] = kb
+                layer.v[pages, offs] = vb
+                layer.k_idx[pages, offs] = k_idx[bi]
+                allpos = torch.arange(p0 + s, device = x.device)
+                apages = block_table[bi, allpos // PAGE_SIZE].long()
+                aoffs = allpos % PAGE_SIZE
+                k_all, v_all, ki_all = layer.k[apages, aoffs], layer.v[apages, aoffs], layer.k_idx[apages, aoffs]
+            else:
+                k_all, v_all, ki_all = kb, vb, k_idx[bi]
+            allowed = self.selection(qib, ki_all, qpos)                          # (s, N)
+            selections.append(allowed)
+            qh = qb.transpose(0, 1)                                              # (nq, s, hd)
+            kh = k_all.float().transpose(0, 1).repeat_interleave(rep, dim = 0)    # (nq, N, hd)
+            vh = v_all.float().transpose(0, 1).repeat_interleave(rep, dim = 0)
+            scores = torch.matmul(qh, kh.transpose(-1, -2)) * hd ** -0.5
+            scores = scores.masked_fill(~allowed.unsqueeze(0), float("-inf"))
+            o = torch.matmul(torch.softmax(scores, dim = -1), vh)                # (nq, s, hd)
+            outs.append(o.transpose(0, 1).reshape(s, nq * hd))
+        self.last_selection = selections
+        o = torch.stack(outs) * torch.sigmoid(gate)
+        return self.o_proj.forward(o.half(), params, out_dtype = out_dtype or self.out_dtype)

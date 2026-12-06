@@ -371,10 +371,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        fused_shared_gate: bool = True,
     ):
         super().__init__(config, key, None)
 
+        # fused_shared_gate=False keeps the sigmoid shared-expert gate out of the fused
+        # add_sigmoid_gate_proj kernel (and so out of the BC graphs that call it), using the
+        # separate gate projection + add_sigmoid_gate instead. On gfx1101 the fused kernel's
+        # block reduction is wrong (docs/QWEN4-PORT-SCOPE.md); Qwen4 opts out until it is fixed.
+        self.fused_shared_gate = fused_shared_gate
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div
         self.router_type = router_type
@@ -821,6 +827,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 and self.shared_experts.bc is not None
                 and self.shared_experts_post_norm is None   # TODO: embed post_norm in BC
                 and not self.alt_residual_channel  # TODO: allow residual channel switching in BC (Gemma4)
+                and (self.fused_shared_gate or not self.shared_gate)
             ):
                 self.bc_sh_exp = True
                 sh_exp_bc = self.shared_experts.bc
@@ -1651,7 +1658,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if self.shared_experts_post_norm:
                 y = self.shared_experts_post_norm.forward(y, params)
             if self.shared_gate:
-                if bsz > 32:
+                if bsz > 32 or not self.fused_shared_gate:
                     z = self.shared_gate.forward(x, params)
                     ext.add_sigmoid_gate(y, z, final_hidden_states)
                 else:
@@ -1744,6 +1751,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 "act_limit": self.act_limit,
                 "alt_residual_channel": self.alt_residual_channel,
                 "key_tid2eid": self.tid2eid_key,
+                "fused_shared_gate": self.fused_shared_gate,
             },
             # Hash-MoE bootstrap layers (DeepSeek-V4): frozen token->experts table, needed
             # wherever routing runs (the output device, like the routing gate)

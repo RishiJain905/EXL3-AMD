@@ -546,7 +546,12 @@ class GatedDeltaNet(Module):
         for rl in self.recurrent_layers:
             rl.alloc(device)
 
+        # The fused BC decode paths apply the native (silu) gated norm; a layer whose norm has
+        # another gate (Qwen4: sigmoid) has norm.bc = None and must stay on the torch path
+        native_norm = getattr(self.norm, "native_gate", True)
+
         is_quantized = (
+            native_norm and
             self.qkvz_proj is not None and self.qkvz_proj.quant_format_id() == "exl3" and
             self.ba_proj is not None and self.ba_proj.quant_format_id() is None and
             self.o_proj is not None and self.o_proj.quant_format_id() == "exl3"
@@ -598,6 +603,7 @@ class GatedDeltaNet(Module):
             self.conv1d_weight_flat = self.conv1d_weight.squeeze(1).contiguous()
 
         is_quantized_split = (
+            native_norm and
             device != torch.device("cpu") and
             self.qkvz_proj is None and self.ba_proj is None and
             self.qkv_proj is not None and self.qkv_proj.quant_type == "exl3" and
