@@ -1,5 +1,71 @@
 # Release validation
 
+## Qwen4 Phase 0 BF16 reference: 2026-12-06
+
+Qwen4-35B-A3B, RX 7800 XT / gfx1101, WSL `EXL3-Runtime`, branch `qwen4-port`.
+transformers 5.27.0.dev0 (git `fbdb715c41`) in the side folder
+`~/.local/share/quantlab/qwen4-tf-main`, torch 2.13.0+rocm7.2, fp32 compute on
+BF16 weights, eager attention and experts, torch GDN. No EXL3-AMD Qwen4 code
+exists yet; this is the reference the port and its quants are checked against.
+Plan and design: [QWEN4-PORT-SCOPE.md](QWEN4-PORT-SCOPE.md).
+
+- **Checkpoint integrity:** all 33 BF16 shards of `Qwen/Qwen4-35B-A3B`
+  (revision `849378c8db`, 113.7 GB, on D:) match the Hub's LFS SHA-256
+  (`scripts/check_qwen4_shard_hashes.py`).
+- **Harness equivalence** (`scripts/check_qwen4_ref_harness.py`): the
+  layer-streamed harness reproduces a tiny random `Qwen4MoeTextModel` exactly
+  (worst relative difference 0.0 on CPU and GPU; 7/37/83-token prompts with
+  mid-sequence EOS, sparse path exercised). A rolled n-gram table is detected
+  (layer-1 difference ≈3.2).
+- **Device check** (`scripts/check_qwen4_ref_device.py`, first 1,040 tokens of
+  the long prompt): the GPU reproduces the saved logits (relative difference
+  1.6e-5), so the run is deterministic; CPU and GPU give the same next-token
+  losses (ppl 34.798 vs 34.800, the same high-loss positions). The residuals
+  themselves drift apart, as MoE routing near-ties flip between devices: per-
+  layer relative difference ≈2e-6 through layer 9, then rising to a median of
+  4.9% (max 47%) by layer 39; final logits differ by up to 21% of their max.
+  Two correct fp32 runs therefore agree only statistically past layer 10, so
+  real-weight per-layer parity has to replay single layers from the saved
+  inputs, not compare end-to-end residuals.
+- **Engram** (`scripts/check_qwen4_engram.py`): Unsloth's
+  `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` holds one IQ4_NL tensor of
+  160,003,584 × 128 (72-byte rows, data at byte 192, no trailing bytes). Against
+  the BF16 table on 2,383 rows (uniform samples plus every shard boundary):
+  cosine median 0.9971, minimum 0.9952; shuffled-row control 0.0014. The
+  runtime copy lives in the EXL3-Runtime ext4 filesystem on F: NVMe
+  (`~/.local/share/quantlab/models/qwen4/`), SHA-256 `da740466…87ba2b`,
+  identical to the D: original; see `.runtime/MODEL-STORAGE.md`.
+- **Tokenizer:** reproduces the README ids; the tiktoken tokenizer and
+  `tokenizer-compat/tokenizer.json` give identical ids on every prompt.
+- **Reference build** (`scripts/build_qwen4_reference.py`, 3,606 s,
+  `.runtime/qwen4-ref/`): six chat prompts (coding, math, systems, tool_call,
+  multilingual, and a 3,996-token code-reading prompt past the 2,051-token
+  sparse boundary). Saved fp32 logits at every position, the 8192-wide
+  pre-mixer residual (MTP input), per-layer residuals, n-gram row ids and an
+  EOS-reset synthetic sequence.
+- **Sanity, on trained tokens only.** Qwen4 post-training puts loss only on
+  assistant bodies, reasoning, tool calls and the closing `<|im_end|>`
+  (`encoding_qwen4.py`), so system, user, tool and header tokens are not
+  scored. Assistant-span ppl / top-1 against the prompt text: coding 2.22 /
+  82.4%, math 1.53 / 88.1%, tool_call 1.84 / 87.1%, multilingual 3.07 / 71.6%,
+  systems 6.53 / 58.0%, long_code 9.06 / 54.5% (a hand-written summary; misses
+  are synonyms). No assistant position predicts `<|endoftext|>`. Whole-
+  transcript numbers (e.g. long_code 55.0, with 905 `<|endoftext|>` argmaxes
+  inside the user turn) come from the untrained spans and stay in `meta.json`
+  only as diagnostics.
+- **Raw-text probes** (`scripts/probe_qwen4_ref.py`): a ~300-token code block
+  given twice is predicted at top-1 99.7% / ppl 1.02 on the second copy;
+  counting to 80 is 100% on the second half; "Reason" → "ing" costs 2.35 nats
+  as raw text versus 16.4 inside the masked chat system turn. Swapping every
+  expert's gate/up halves drops the copy to 85.7% and collapses the raw
+  sentence, so the gate-first fused layout is the right one.
+- **Comparisons against this reference** (Phase 1 parity, Phase 2 KLD and
+  same-top-1) use the BF16 logits at every position, masked spans included:
+  they measure agreement with BF16, not text accuracy.
+- Not validated: an independent runtime on the same weights (vLLM, SGLang
+  and qwengine do not run on this card). The Phase 1 EXL3-AMD torch path will
+  be the second implementation.
+
 ## Decode profiling and narrow dense GEMM: 2026-09-28
 
 RX 7800 XT / gfx1101, WSL `EXL3-Runtime`. Details in

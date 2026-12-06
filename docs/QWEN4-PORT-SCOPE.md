@@ -12,8 +12,9 @@ Design references:
 - `satellitedown/qwengine` (CUDA/Blackwell-only; cloned to
   `F:/Personal/AI/Qwen-Engine/qwengine`). Read it for algorithms only; its
   kernels are sm_120a PTX.
-- transformers `models/qwen4_moe` and llama.cpp `src/models/qwen4exp.cpp`,
-  the two references used for correctness.
+- transformers `models/qwen4_moe`: the executable reference (Phase 0).
+- llama.cpp `src/models/qwen4exp.cpp`: source read for the spec only (MTP
+  pairing, GGUF transforms); not built or run.
 
 ## What is new compared with Qwen3.5-MoE
 
@@ -106,40 +107,60 @@ The budget leads to three conclusions:
 - **Where the table lives at runtime:** inside the EXL3-Runtime ext4 disk
   (F: NVMe), never on `/mnt/*` and never on the D: HDD (about 35 ms per
   random read). Each token reads 16 rows, about 1.2 KB.
-- **Disk space:** F: has about 51 GB free and must hold the 11.5 GB table plus
-  the ~14 GB EXL3 output if it moves off D:.
+- **Disk space:** F: had 225 GiB free on 2026-12-05 after the user cleared
+  space. It holds the 11.5 GB table (copied into the EXL3-Runtime disk after
+  download) and the ~14 GB EXL3 output.
 
 ## Phases
 
 Each phase ends with the stated exit check. Record dated results in
 `VALIDATION.md`, as for the other models.
 
-### Phase 0: references and baseline
+### Phase 0: BF16 reference
 
-- Build current upstream llama.cpp (the TQ-Optimizer forks predate Qwen4
-  support, PR #33626) and run one Unsloth GGUF. This is a working baseline and
-  gives same-card tok/s numbers.
-- Write `scripts/measure_qwen4_kld.py`, modelled on `measure_inkling2_kld.py`.
-  - That script is a standalone, hand-written BF16 forward. It streams one
-    layer's shard at a time onto the GPU in a single pass over all evaluation
-    prompts, and it does not use the EXL3 architecture module.
-  - The Qwen4 version computes the BF16 reference logits on a fixed
-    multi-domain prompt set. It also saves per-layer hidden states, which
-    become the Phase 1 oracle.
-  - n-gram rows are read straight from the BF16 shards.
-  - Running all of transformers is not possible here: about 72 GB of core
-    weights against the 24 GiB WSL limit.
-- Sanity-check the reference itself against llama.cpp running UD-Q8_K_XL on
-  the same prompts. Mean KLD should land near Unsloth's 0.017.
-- Measure the relevant Unsloth GGUFs on the same prompt set, so the EXL3 and
-  GGUF numbers come from one method.
-- Check engram GGUF row order and dequantization: parse the GGUF header, then
-  compare about 1,000 random rows against the BF16 shards.
+Decided 2026-12-05: no llama.cpp baseline or GGUF measurements; the work
+targets EXL3-AMD only. The trusted reference is transformers' own Qwen4 code.
+
+- **Environment.** transformers main (which has `qwen4_moe`; the runtime venv
+  has 5.16.1, which does not) plus a newer `huggingface_hub` and `gguf` live
+  in a side directory, `~/.local/share/quantlab/qwen4-tf-main` inside
+  EXL3-Runtime. Only the reference scripts put it on `PYTHONPATH`; the
+  runtime venv is unchanged.
+- **`scripts/build_qwen4_reference.py`** streams transformers'
+  `Qwen4MoeTextDecoderLayer` one layer at a time:
+  - Build the config from `config.json`; reuse the model's own preamble
+    (rotary, compression and recurrent masks, the 4-stream repeat).
+  - Construct each layer on the meta device and load only that layer's
+    tensors with `assign=True`. Missing or unexpected keys other than the
+    n-gram table are an error.
+  - Run every prompt through it, then free it.
+  - Layer 1's 160M-row n-gram `nn.Embedding` is never allocated. A
+    substitute gathers the rows from the BF16 shards on D: (sorted reads).
+  - Compute in fp32 with BF16 weights. A full model in transformers does not
+    fit: about 72 GB of core weights against the 24 GiB WSL limit.
+- **Prompts.** Short multi-domain chat prompts, plus one of about 4K tokens
+  so the sparse QSA path (past 2,051 tokens) is exercised.
+- **Saved** (under `.runtime/qwen4-ref/`, not in git):
+  - token ids, fp32 logits and n-gram row ids;
+  - row ids for a synthetic sequence with an EOS mid-window;
+  - fp32 hidden states after every layer for the short prompts, and a slice
+    around the 2,052 boundary of the long one;
+  - the final pre-mixer 8192-wide residual at every position, so MTP work
+    never needs another pass over the checkpoint.
+- **Checks that replace the llama.cpp cross-check:**
+  - *Harness equivalence:* on a tiny random config, the streamed harness
+    must match transformers' full `Qwen4MoeTextModel` exactly, including the
+    n-gram substitute. This needs no weights.
+  - *Real-weight sanity:* teacher-forced next-token accuracy and perplexity on
+    the prompts must look like a working model.
+- **Engram check:** parse the IQ4_NL engram GGUF with gguf-py (its reader and
+  dequantizer, not a hand-typed codebook). Compare rows sampled uniformly
+  over all 160M rows, plus shard boundaries, against the BF16 shards by
+  per-row cosine, with a shuffled-row control.
 
 Exit:
-- baseline numbers recorded;
-- the BF16 streaming reference agrees with llama.cpp Q8 at the expected KLD;
-- reference logits and hidden states saved;
+- harness equivalence passes on the tiny config;
+- reference logits, row ids and hidden states saved; sanity numbers recorded;
 - engram rows checked.
 
 ### Phase 1: PyTorch reference architecture
@@ -157,10 +178,29 @@ Add `architecture/qwen4.py` and register it. It contains:
   `Qwen3_5MTPModel` type checks to cover it.
 
 Exit:
-- Hidden states after each layer match the Phase 0 BF16 streaming reference,
-  both in the dense regime (≤ 2051 tokens) and past it (sparse).
+- **Tiny checkpoint (exact, fast):** a random tiny `Qwen4MoeTextModel` saved
+  in the real key layout (prefix, `lm_head`, split n-gram shards) loads
+  through the EXL3 config, and every layer matches transformers' full model
+  within the fp16-activation tolerance. The prompts cross the sparse
+  boundary and include EOS resets. Negative controls (a silu gate, rolled
+  n-gram rows) must fail.
+- **Real weights, single-layer replay:** each layer fed the saved layer i−1
+  residual matches the saved layer i residual. End-to-end residuals cannot
+  be the criterion: two correct fp32 runs drift apart after layer ~10 from
+  MoE routing near-ties (VALIDATION.md, Phase 0 device check). Past 2,051
+  tokens this needs full-position residuals for `long_code`, which the
+  Phase 0 cache does not keep; add them in a rebuild before claiming sparse
+  per-layer parity.
+- **Real weights, end-to-end:** KLD and same-top-1 of the final logits
+  against the Phase 0 logits at every position.
 - The n-gram row ids match the reference hash exactly, including EOS
   resets.
+- Cached generation (one-shot, chunked and token-by-token prefill across a
+  group-of-4 boundary, the 2,051 boundary and an EOS) matches the uncached
+  forward.
+- Shared-code changes are opt-in with the old default, and the existing
+  unit suite plus Inkling2 parity still pass (user requirement 2026-12-06:
+  nothing other models use may break).
 
 ### Phase 2: conversion
 
@@ -177,9 +217,11 @@ Exit:
   - always-active weights at K4–K6;
   - HC at K6 and K8.
 
-Exit: a mean KLD and same-top-1 table vs BF16, on the Phase 0 set, next to
-the GGUF rows. For orientation, Unsloth's own numbers are UD-IQ3_XXS
-0.076 / 90.0%, UD-Q3_K_XL 0.057 / 91.4% and UD-Q4_K_XL 0.0375 / 93.2%.
+Exit: a mean KLD and same-top-1 table vs BF16 on the Phase 0 set. With no
+GGUF measured here, the only comparison is Unsloth's published numbers,
+which use a different prompt set, so treat them as orientation, not a
+like-for-like ranking: UD-IQ3_XXS 0.076 / 90.0%, UD-Q3_K_XL 0.057 / 91.4%,
+UD-Q4_K_XL 0.0375 / 93.2%.
 
 ### Phase 3: native decode kernels (gfx1101)
 
@@ -234,13 +276,26 @@ see the TQ bench notes); launch count and host gap from
 
 ### Phase 5: speculative decoding
 
-- **MTP first.** Verification at T ≤ 8 needs rollback of the indexer pooled
-  keys and raw-key ring, the PLE token history and conv state, and the GDN
-  state (which already exists).
-- **DFlash2 next:** [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-  395M parameters (about 0.2 GB at 4 bit). It shares the DFlash2 port planned
-  in [SPEED-TARGETS-PLAN.md](SPEED-TARGETS-PLAN.md).
-- No DSpark drafter exists for Qwen4.
+- **MTP only** (decided 2026-12-05; no external drafter is downloaded).
+  Verification at T ≤ 8 needs rollback of the indexer pooled keys and raw-key
+  ring, the PLE token history and conv state, and the GDN state (which
+  already exists).
+- MTP now has an executable oracle (checked 2026-12-06): transformers main
+  (`fbdb715c41`, "Add mtp" #51701) has `MtpModel` / `MtpLayerHC` in
+  `modeling_layers.py`, and `conversion_mapping.py` maps the checkpoint's
+  `mtp.fc_embedding` / `fc_hidden` / `pre_fc_norm_*` /
+  `hyper_connection_mixer` to `e_proj` / `h_proj` / `enorm` / `hnorm` /
+  the mixer. The form is
+  `e = e_proj(enorm(embed(tok)))`; `h = h_proj(hnorm(R))` per 2048 stream,
+  where `R` is the 8192-wide pre-mixer residual and `hnorm` is the grouped
+  (per-stream) `(1 + w)` RMSNorm; `h + e` broadcast over the streams feeds
+  one decoder layer and then the MTP mixer. Confirm position ids and which
+  `R` (position t) pairs with which token against `MtpModel`'s forward and
+  its generation path, and check the draft top-1 on the saved pre-mixer
+  residuals. An open upstream PR (#51733) skips the Qwen4-MoE MTP generate
+  test, so treat its generation glue with care.
+- No DSpark drafter exists for Qwen4. The RadixArk DFlash2 drafter is out of
+  scope.
 
 Exit: tok/s and tokens per round at greedy and at the serving sampler.
 
@@ -275,7 +330,10 @@ comes after decode.
   calibration time for 256 experts is unknown.
 - **Engram file layout.** The 192-byte header layout must be confirmed by
   parsing, not assumed.
-- **MTP details.** The MTP position ids and the single 8192-wide hidden norm
-  come only from llama.cpp (qwengine agrees on the norm).
-- **Branch state.** `dev-latest` has uncommitted work. Start the port on its
-  own branch once that work is committed.
+- **MTP details.** transformers main now implements the Qwen4 MTP layer
+  (Phase 5); position ids and the generation pairing still need checking.
+- **No external cross-check.** With llama.cpp dropped, the reference rests
+  on transformers' code plus the harness equivalence test. A bug in
+  transformers' Qwen4 port itself would go undetected.
+- **Branch.** The port lives on `qwen4-port`, branched from `dev-latest` at
+  fe2e29f.
