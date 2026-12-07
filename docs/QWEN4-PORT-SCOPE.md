@@ -303,6 +303,10 @@ identity.
 
 ### Phase 4: decode step graph
 
+**Status: closed 2026-12-08** (docs/VALIDATION.md, Phase 4 steps 1-2 and exit). Decode
+49.7 -> ~57 tok/s at 166 tokens (fused QSA norm + RoPE); whole-step capture deferred (~3%
+measured); the one-row EXL3 linear fixed cost is the next lever.
+
 **Measured 2026-12-08** (docs/VALIDATION.md, Phase 4 step 1): after Phase 3 the eager step
 is no longer launch-bound. A captured step replays in 17.4 ms against 18.0 ms eager (~3%), and
 a dispatch costs 2-3 us on the GPU. The work below is kept for later; Phase 4 targets GPU

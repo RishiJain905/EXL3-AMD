@@ -1095,6 +1095,7 @@ class Qwen4QSA(Module):
             o = o.reshape(b, s, nq * hd).float() * torch.sigmoid(gate)
             return self.o_proj.forward(o.half(), params, out_dtype = out_dtype or self.out_dtype)
 
+        # (Fusing q/k norm + RoPE here as on the dense path measured no gain: 2026-12-08)
         q = _rms_1p(q_raw, self.q_norm, self.rms_norm_eps)
         k = _rms_1p(k_raw, self.k_norm, self.rms_norm_eps)
         q_idx = _rms_1p(qk[..., :nI * dI].view(b, s, nI, dI), self.idx_q_norm, self.rms_norm_eps)

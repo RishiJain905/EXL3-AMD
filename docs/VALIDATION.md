@@ -1,5 +1,34 @@
 # Release validation
 
+## Qwen4 Phase 4 exit: 2026-12-08
+
+- **Fused norm + RoPE verified on real weights.** `check_qwen4_qsa_sparse.py --compare rope`
+  runs every QSA layer through both paths on the same input during decode and counts the
+  `ext.rope` calls: active in all 10 layers, worst output difference 1.46e-3 (FP16 rounding),
+  on the coding prompt (dense path) and on long_code. Applying the same fusion to the sparse
+  path (past the budget) measured no gain (43.2 / 42.3 tok/s off, 42.7 / 41.0 on) and was not
+  kept.
+- **GEMV split-K warps.** The heuristic is already the best setting for Qwen4 decode (default
+  54.6 / 54.0 tok/s; 16 warps the same; 8 warps 52.2 / 53.1; 4 warps 49.2 / 48.4; LDS core
+  44.2 / 44.7).
+- **Operations per decode step** (`scripts/count_qwen4_dispatches.py`, coding prompt): 413
+  quantized-linear calls (one-row EXL3 GEMV: input rotation, split-K dot, output rotation, so
+  about 1,240 kernels), 685 other native calls, and 720 PyTorch ops on GPU tensors (303 dtype
+  conversions, 251 reshape/slice ops, many of which launch no kernel). Roughly 2,000-2,600
+  operations, so with 2-3 us per dispatch about half of the ~17 ms step is per-kernel cost.
+- **Decode** (greedy, host sync per token): 57.2-57.5 tok/s at 166 tokens (Phase 3 exit:
+  49.6-49.8), 40.1-42.2 tok/s at 4k (Phase 3 exit: 40.9-42.1; the dense-path change does not
+  apply there).
+- **Host gap.** Eager decode is GPU-bound: a captured step replays in 17.4 ms against 18.0 ms
+  eager, so the host adds about 0.6 ms (3%) per token.
+
+**Deferred, with the measured reasons.**
+- Whole-step graph capture: about 3%; blockers are the CPU token embedding, the PLE's host
+  hashing and host-indexed conv state, and host-derived positions in QSA.
+- The fixed cost of one-row EXL3 linears (three kernels per call, ~413 calls per token): folding
+  the input rotation into the split-K dot kernel would remove one kernel per call, but changes
+  the inherited GEMV that every model uses at one row.
+
 ## Qwen4 Phase 4, step 2: fused QSA norm + RoPE below the index budget: 2026-12-08
 
 On the dense QSA path (sequence within the 2048-token budget) the q/k RMSNorms and the partial

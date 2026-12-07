@@ -31,6 +31,9 @@ def main() -> int:
     p.add_argument("--prompt", default = "long_code")
     p.add_argument("--steps", type = int, default = 8)
     p.add_argument("--tol", type = float, default = 1e-2, help = "max relative output difference")
+    p.add_argument("--compare", choices = ("pool", "rope"), default = "pool",
+                   help = "pool: gathered vs mask path past the budget (default); rope: fused q/k norm + "
+                          "RoPE vs PyTorch ops (EXL3_QWEN4_QSA_FUSED_ROPE), at the --prompt's length")
     args = p.parse_args()
 
     import qwen4_engine
@@ -43,7 +46,10 @@ def main() -> int:
     with qwen4_engine.gpu_lease("qwen4-qsa-sparse-check"):
         cfg, model, cache = qwen4_engine.load(args.model_dir, cache_tokens = cache_tokens)
         qsas = [m.attn for m in model.modules if isinstance(getattr(m, "attn", None), Qwen4QSA)]
-        assert T > qsas[0].index_budget, "prompt must be longer than the index budget"
+        if args.compare == "pool":
+            assert T > qsas[0].index_budget, "prompt must be longer than the index budget"
+        env_key = "EXL3_QWEN4_QSA_POOL" if args.compare == "pool" else "EXL3_QWEN4_QSA_FUSED_ROPE"
+        assert qsas[0].q_norm_raw is not None or args.compare == "pool", "fused RoPE is not available"
         stats = {q.layer_idx: dict(steps = 0, same_selection = 0, max_rel = 0.0) for q in qsas}
         dual = {"on": False}
 
@@ -53,20 +59,36 @@ def main() -> int:
             def fwd(x, params, *a, **k):
                 if not dual["on"]:
                     return orig(x, params, *a, **k)
-                os.environ["EXL3_QWEN4_QSA_POOL"] = "0"
-                old = orig(x, params, *a, **k).float()
-                sel_old = q.last_selection[0]
-                os.environ["EXL3_QWEN4_QSA_POOL"] = "1"
+                os.environ[env_key] = "0"
                 q.record_selection = True
+                old = orig(x, params, *a, **k).float()
+                sel_old = q.last_selection[0] if q.last_selection else None
+                os.environ[env_key] = "1"
+                calls["rope"] = 0
                 new = orig(x, params, *a, **k)
-                sel_new = q.last_selection[0]
+                sel_new = q.last_selection[0] if q.last_selection else None
                 st = stats[q.layer_idx]
                 st["steps"] += 1
-                st["same_selection"] += int(torch.equal(sel_old, sel_new))
+                st["fused_calls"] = st.get("fused_calls", 0) + calls["rope"]
+                st["same_selection"] += int(sel_old is None and sel_new is None
+                                            or (sel_old is not None and sel_new is not None and torch.equal(sel_old, sel_new)))
                 st["max_rel"] = max(st["max_rel"], ((new.float() - old).norm() / old.norm()).item())
                 return new
             q.forward = fwd
 
+        calls = {"rope": 0}
+        from exllamav3.modules.arch_specific import qwen4 as Q
+        real_ext = Q.ext
+
+        class ExtProxy:
+            def __getattr__(self, k):
+                if k == "rope":
+                    def rope(*a, **kw):
+                        calls["rope"] += 1
+                        return real_ext.rope(*a, **kw)
+                    return rope
+                return getattr(real_ext, k)
+        Q.ext = ExtProxy()
         for q in qsas:
             wrap(q)
 
@@ -90,12 +112,14 @@ def main() -> int:
             nxt = logits[:, -1:].argmax(-1).cpu()
         for r in rs:
             r.free()
-    os.environ.pop("EXL3_QWEN4_QSA_POOL", None)
+    os.environ.pop(env_key, None)
     worst = max(s["max_rel"] for s in stats.values())
     all_same = all(s["same_selection"] == s["steps"] for s in stats.values())
-    ok = all_same and worst <= args.tol
+    fused_seen = all(s.get("fused_calls", 0) > 0 for s in stats.values()) if args.compare == "rope" else True
+    ok = all_same and worst <= args.tol and fused_seen
     print(json.dumps(dict(prompt_tokens = T, decode_steps = args.steps, qsa_layers = len(stats),
-                          identical_selection = all_same, worst_rel = round(worst, 7), pass_ = ok)))
+                          compare = args.compare, identical_selection = all_same, fused_active = fused_seen,
+                          worst_rel = round(worst, 7), pass_ = ok)))
     for li, st in stats.items():
         print(li, st)
     print("PASS" if ok else "FAIL")
