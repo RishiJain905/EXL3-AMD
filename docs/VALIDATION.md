@@ -1,5 +1,81 @@
 # Release validation
 
+## Qwen4 Phase 3 decode, step 3: QSA host sync and dense native attention: 2026-12-07
+
+- **Host sync.** QSA read the sequence lengths with `.tolist()` on their device copy, a host
+  sync in every QSA layer (10 per token). It now reads the host copy in `params`. Decode KLD is
+  bit-identical (systems, chunk 1: 0.08058). Decode 32.1 -> 33.5-34.8 tok/s at 166 tokens,
+  28.1 -> 29.7-29.8 at 4k.
+- **Dense native attention.** While every sequence fits the index budget (2048 tokens) the
+  selection is plain causal attention, so QSA hands RoPE'd q/k/v to `attn_dispatch`, the
+  paged cache write + attention used by standard Attention layers; the raw indexer keys still
+  go to the `k_idx` plane, and longer sequences keep the PyTorch sparse path.
+  `EXL3_QWEN4_QSA_NATIVE_DENSE=0` restores the PyTorch path. Cache checks pass on the tiny
+  checkpoint and its EXL3 conversion (budget 16, so steps cross from the native dense path to
+  the sparse path that reads K/V the native path wrote). 35B KLD against BF16, 128-token
+  prefill: coding 0.024, math 0.012, systems 0.076, tool_call 0.032, multilingual 0.083,
+  long_code 0.084 (multilingual is 0.004 above its earlier range, inside the run-to-run
+  floor); single-token decode: systems 0.073, coding 0.024. QSA time at 166 tokens,
+  interleaved off/on/off/on: 7.03, 6.71, 7.04, 6.59 ms per token (about -5%); total decode
+  time stays within run noise (35-38 tok/s). Kept because it is measured and puts dense QSA on
+  the native paged kernels, which the Phase 4 decode graph needs. The remaining QSA time at
+  short context is about 25 small PyTorch ops per layer (RoPE, norms, casts).
+
+## Qwen4 Phase 3 decode, step 2: QSA grouped-query attention without K/V copies: 2026-12-07
+
+The PyTorch QSA path repeated the gathered K/V history 8 times in FP32
+(`repeat_interleave`) for the 16 query heads that share 2 KV heads, about 64 MB per tensor
+per layer per token at 4k context. The query heads are now stacked per KV head and attend in
+one batched matmul per KV head: the same FP32 arithmetic in a different matmul shape.
+
+- Tiny replay (QSA budget 16, so sparse selection is exercised) passes: worst layer p95 1.17%,
+  same top-1 100%, controls detected. Cache checks pass on the tiny checkpoint and its EXL3
+  conversion.
+- 35B KLD against BF16, 128-token prefill: long_code assistant 0.102 / 84.4% top-1, systems
+  0.081 / 91.4%, inside the Phase 2 ranges.
+- QSA time at 4k context (long_code): 25.0 -> 14.4 ms per token. Decode: 32.1 tok/s at 166
+  tokens, 28.1 tok/s at 4k (16.5 profiled before both steps). Remaining at 4k, ms per token
+  (profiled): QSA 14.4, HC mix incl. inject 6.0, GDN 6.0, MoE 5.4, PLE 3.2, HC down/up 4.0,
+  rest 3.8.
+
+## Qwen4 Phase 3 decode, step 1: baseline profile and HC inject: 2026-12-07
+
+Converted profile-1 model (Phase 2), `qwen4-sgfix-v1`, RX 7800 XT / gfx1101, WSL. Decode is
+greedy, one token per forward with a host sync per token (`scripts/bench_qwen4_decode.py`, 96
+warm tokens after 16 warm-up tokens, coding prompt unless stated).
+
+**Baseline.** 23-25 tok/s at 166 tokens of context (39.6-43.6 ms per token). Per-module time
+from HIP events around each forward (`--profile`; includes launch time, so it reads as time
+spent per module rather than pure kernel time), ms per token:
+
+| Part | 166-token context | 4k context (long_code) |
+|---|---:|---:|
+| HC inject projection (80 sites, 8192 -> 4) | 12.3 | 12.3 |
+| QSA attention (10 layers) | 8.2 | 25.0 |
+| HC mix glue (norm, casts, silu, sigmoid, mean) | 5.8 | 5.9 |
+| GDN (30 layers) | 5.7 | 5.7 |
+| MoE (40 layers) | 5.2 | 5.3 |
+| PLE | 4.9 | 3.3 |
+| HC down + up projections | 4.0 | 4.0 |
+| Rest of block, HC residual writes, head, mixer | 3.8 | 3.8 |
+
+**HC inject.** The 8192 -> 4 projection (FP16 in, FP32 out) went through `ext.hgemm`, whose
+WMMA tile path costs 142 us per call at N = 4 (rocBLAS: 57 us). The narrow dense GEMM
+(narrow-gemm ABI) needs N a multiple of 8, so each site now keeps a copy of the inject weight
+padded to 8 columns (64 KB per site; stored tensors unchanged) and uses it for 1-8 rows:
+5.4 us per call, and closer to a float64 reference (abs error 1.5e-6 against 8.5e-6). More
+rows keep the original projection. The copy is built on first use: a copy taken in `load()`
+was all zeros because tensor loads are deferred, which turned every decode step into garbage
+(KLD 12-16 against BF16) until the first-use build replaced it. `EXL3_QWEN4_INJECT_NARROW=0`
+restores the original projection.
+
+- Tiny replay and the quantized tiny cache check pass.
+- 35B KLD against BF16, 128-token prefill: every prompt inside its Phase 2 range (assistant
+  KLD coding 0.027, math 0.008, systems 0.078, tool_call 0.040, multilingual 0.069, long_code
+  0.085). Single-token decode (chunk 1): systems 0.081, coding 0.024, against 0.081 and 0.025
+  with the override off.
+- Decode speed, interleaved off/on/off/on: 22.6, 32.9, 23.6, 32.3 tok/s (about +40%).
+
 ## Shared-expert gate fix, candidate build `qwen4-sgfix-v1`: 2026-12-06
 
 `block_reduce_sum_broadcast_f` (`reduction.cuh`) now writes the broadcast slot from lane 0

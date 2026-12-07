@@ -27,6 +27,8 @@ from ...cache.fp16 import CacheLayer_fp16
 from ...util.tensor import get_for_device
 from ..module import Module
 from ..linear import Linear
+from ...ext import exllamav3_ext as ext
+from ..attention_fn import attn_dispatch
 
 
 def _rms_1p(x: torch.Tensor, w1p: torch.Tensor, eps: float) -> torch.Tensor:
@@ -99,6 +101,7 @@ class Qwen4GatedResidual(Module):
         else:
             self.inject = None
         self.norm_w = None
+        self.inject_w8 = None
 
     @override
     def optimizer_targets(self):
@@ -109,11 +112,29 @@ class Qwen4GatedResidual(Module):
         super().load(device, **kwargs)
         self.norm_w = _load_1p(self.config, f"{self.key}.hc_norm.weight", device) \
             .view(self.hc_count, self.hidden_size)
+        self.inject_w8 = None                # built on first decode call (loads are deferred)
+
+    def _inject_w8(self):
+        """Runtime copy of the inject weight padded to 8 columns (64 KB per site; the stored
+        tensor keeps its 4 columns). At decode, N = 8 takes the narrow dense GEMM (5 us per call)
+        where N = 4 falls back to the WMMA tile path (140 us). Built on first use, not in load():
+        tensor loading is deferred, and a copy taken in load() was all zeros.
+        EXL3_QWEN4_INJECT_NARROW=0 keeps the plain projection (diagnostic override)."""
+        if self.inject_w8 is None:
+            w = getattr(getattr(self.inject, "inner", None), "weight", None)
+            if (w is None or w.dim() != 2 or w.shape[1] != self.hc_count or self.hc_count >= 8
+                    or os.environ.get("EXL3_QWEN4_INJECT_NARROW", "1") == "0"):
+                self.inject_w8 = False
+            else:
+                self.inject_w8 = torch.zeros((w.shape[0], 8), dtype = w.dtype, device = w.device)
+                self.inject_w8[:, :self.hc_count] = w
+        return self.inject_w8
 
     @override
     def unload(self):
         super().unload()
         self.norm_w = None
+        self.inject_w8 = None
 
     @override
     def get_tensors(self):
@@ -130,7 +151,19 @@ class Qwen4GatedResidual(Module):
 
     def mix(self, x: torch.Tensor, params: dict):
         xn_h, mixed = self._read(x, params)
-        inj = 2.0 * torch.sigmoid(self.inject.forward(xn_h, params) / self.hc_count)
+        H = self.hc_count
+        xf = xn_h.view(-1, xn_h.shape[-1])
+        # Only within the narrow kernel's 1-8 rows: at more rows hgemm takes the WMMA path,
+        # and N = 8 there corrupted the 35B model's prefill (KLD 12 vs BF16) although the
+        # projection's own values were right, so larger M keeps the original projection
+        w8 = self._inject_w8() if xn_h.dtype == torch.half and xf.shape[0] <= 8 else False
+        if w8 is not False:
+            z8 = torch.empty((xf.shape[0], 8), dtype = torch.float, device = xf.device)
+            ext.hgemm(xf, w8, z8)
+            z = z8[:, :H].view(*xn_h.shape[:-1], H)
+        else:
+            z = self.inject.forward(xn_h, params)
+        inj = 2.0 * torch.sigmoid(z / H)
         return inj, None, mixed
 
     def apply_(self, x: torch.Tensor, y: torch.Tensor, inj: torch.Tensor, _unused, params: dict):
@@ -840,7 +873,8 @@ class Qwen4QSA(Module):
         layer = self._cache_layer(params)
         if layer is not None:
             block_table = get_for_device(params, "block_table", self.device)
-            past = get_for_device(params, "cache_seqlens", self.device).tolist()
+            # Host copy: .tolist() on the device copy would sync the host once per QSA layer
+            past = params["cache_seqlens"].tolist()
         else:
             past = [int(params.get("position", 0))] * b
             assert past[0] == 0 or b == 1, "uncached Qwen4QSA with an offset expects one sequence"
@@ -853,6 +887,32 @@ class Qwen4QSA(Module):
         qk = self.index_qk_proj.forward(x, params)
         q_idx = _rms_1p(qk[..., :nI * dI].view(b, s, nI, dI), self.idx_q_norm, self.rms_norm_eps)
         k_idx = qk[..., nI * dI:].float()                                         # (b, s, dI) raw
+
+        # Dense native path: while every sequence fits the index budget, the selection is plain
+        # causal attention, so the paged attention kernels used by standard Attention layers
+        # (attn_dispatch: cache write + attention) give the same result in one call. The raw
+        # indexer keys still go to the k_idx plane for later sparse steps.
+        # EXL3_QWEN4_QSA_NATIVE_DENSE=0 keeps the PyTorch path (diagnostic override).
+        if (layer is not None and max(past) + s <= self.index_budget
+                and os.environ.get("EXL3_QWEN4_QSA_NATIVE_DENSE", "1") != "0"):
+            qr, kr = [], []
+            for bi in range(b):
+                p0 = past[bi]
+                tok = torch.arange(p0, p0 + s, device = x.device)
+                cos, sin = self._cos_sin(tok)
+                qr.append(_rope(q[bi], cos, sin))
+                kr.append(_rope(k[bi], cos, sin))
+                pages = block_table[bi, tok // PAGE_SIZE].long()
+                layer.k_idx[pages, tok % PAGE_SIZE] = k_idx[bi]
+            o = attn_dispatch(
+                q = torch.stack(qr).half(), k = torch.stack(kr).half(), v = v.half(),
+                cache = layer, block_table = block_table,
+                cache_seqlens = get_for_device(params, "cache_seqlens", self.device),
+                causal = True, sm_scale = hd ** -0.5,
+            )
+            self.last_selection = None
+            o = o.reshape(b, s, nq * hd).float() * torch.sigmoid(gate)
+            return self.o_proj.forward(o.half(), params, out_dtype = out_dtype or self.out_dtype)
 
         outs, selections = [], []
         rep = nq // nkv
@@ -879,13 +939,15 @@ class Qwen4QSA(Module):
                 k_all, v_all, ki_all = kb, vb, k_idx[bi]
             allowed = self.selection(qib, ki_all, qpos)                          # (s, N)
             selections.append(allowed)
-            qh = qb.transpose(0, 1)                                              # (nq, s, hd)
-            kh = k_all.float().transpose(0, 1).repeat_interleave(rep, dim = 0)    # (nq, N, hd)
-            vh = v_all.float().transpose(0, 1).repeat_interleave(rep, dim = 0)
-            scores = torch.matmul(qh, kh.transpose(-1, -2)) * hd ** -0.5
-            scores = scores.masked_fill(~allowed.unsqueeze(0), float("-inf"))
-            o = torch.matmul(torch.softmax(scores, dim = -1), vh)                # (nq, s, hd)
-            outs.append(o.transpose(0, 1).reshape(s, nq * hd))
+            # GQA without repeating K/V: the `rep` query heads that share a KV head are stacked
+            # along the row dim, one matmul per KV head (head h uses KV head h // rep)
+            qh = qb.transpose(0, 1).reshape(nkv, rep * s, hd)                    # (nkv, rep*s, hd)
+            kh = k_all.float().transpose(0, 1)                                   # (nkv, N, hd)
+            vh = v_all.float().transpose(0, 1)
+            scores = torch.matmul(qh, kh.transpose(-1, -2)) * hd ** -0.5         # (nkv, rep*s, N)
+            scores = scores.view(nkv, rep, s, -1).masked_fill(~allowed.view(1, 1, s, -1), float("-inf"))
+            o = torch.matmul(torch.softmax(scores.view(nkv, rep * s, -1), dim = -1), vh)
+            outs.append(o.view(nq, s, hd).transpose(0, 1).reshape(s, nq * hd))
         self.last_selection = selections
         o = torch.stack(outs) * torch.sigmoid(gate)
         return self.o_proj.forward(o.half(), params, out_dtype = out_dtype or self.out_dtype)
