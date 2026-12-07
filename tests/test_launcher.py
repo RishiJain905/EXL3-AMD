@@ -1162,3 +1162,39 @@ class ServeLifetimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SelectExtensionTests(unittest.TestCase):
+    def _model(self, d, archs):
+        (Path(d) / "config.json").write_text(json.dumps({"architectures": archs}), encoding="utf-8")
+        return d
+
+    def test_override_applies_only_to_its_architecture(self):
+        good = "b" * 64
+        base = {"extension_dir": "default/lib", "extension_sha256": "a" * 64,
+                "architectures": {"Qwen4MoeForConditionalGeneration": {"extension_dir": "qwen4/lib",
+                                                                       "extension_sha256": good}}}
+        with tempfile.TemporaryDirectory() as d:
+            rt = dict(base)
+            self.assertEqual(launch.select_extension(rt, self._model(d, ["Qwen4MoeForConditionalGeneration"])),
+                             "Qwen4MoeForConditionalGeneration")
+            self.assertEqual((rt["extension_dir"], rt["extension_sha256"]), ("qwen4/lib", good))
+        with tempfile.TemporaryDirectory() as d:
+            rt = dict(base)
+            self.assertIsNone(launch.select_extension(rt, self._model(d, ["Inkling2ForCausalLM"])))
+            self.assertEqual(rt["extension_dir"], "default/lib")
+
+    def test_no_override_table_or_config_keeps_default(self):
+        rt = {"extension_dir": "default/lib", "extension_sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(launch.select_extension(rt, d))
+            rt["architectures"] = {"X": {"extension_dir": "x", "extension_sha256": "c" * 64}}
+            self.assertIsNone(launch.select_extension(rt, d))          # no config.json
+        self.assertEqual(rt["extension_dir"], "default/lib")
+
+    def test_invalid_override_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._model(d, ["X"])
+            for bad in ({"extension_dir": "x"}, {"extension_dir": "x", "extension_sha256": "zz"}, "x"):
+                with self.assertRaises(ValueError):
+                    launch.select_extension({"architectures": {"X": bad}}, d)

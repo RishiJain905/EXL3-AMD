@@ -425,6 +425,9 @@ class SpecRound:
         import torch
         target = draft_model.attached_model()
         head = target.modules[target.logit_layer_idx]
+        # Drafts whose state is not the head's input (Qwen4 MTP: a pre-mixer residual) map it
+        if hasattr(draft_model, "head_input"):
+            state = draft_model.head_input(state, params)
         logits = head.forward(head.prepare_for_device(state, params), params)
         logits = logits[:, -1, :self.vocab]
         out = []

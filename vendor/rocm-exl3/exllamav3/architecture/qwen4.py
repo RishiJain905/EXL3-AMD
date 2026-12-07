@@ -376,9 +376,11 @@ class Qwen4Block(TransformerBlock):
 class Qwen4MTPModel(Model):
     """Qwen4 MTP draft (`MtpModel` / `MtpLayerHC`): input fusion of the target's pre-mixer
     residual at position t with the embedding of token t + 1 (Qwen4MTPInput), one QSA decoder
-    layer with gated-residual sites and MoE (its own KV / indexer cache), and the MTP mixer. The
-    mixer output goes through the target's lm_head (sample_from_state). For chained drafts the
-    layer's own pre-mixer residual is left in params["qwen4_premixer"]."""
+    layer with gated-residual sites and MoE (its own KV / indexer cache), and the MTP mixer.
+
+    forward() returns the layer's own pre-mixer residual (b, s, H*D) FP16, the state the generator
+    feeds back as `target_hidden` for the next chained draft; head_input() applies the MTP mixer
+    to such a state for the target's lm_head (sample_from_state, speculative sampling)."""
 
     def __init__(self, config: Qwen4MoeConfig, **kwargs):
         super().__init__(config, **kwargs)
@@ -397,6 +399,7 @@ class Qwen4MTPModel(Model):
         self.modules.append(_qwen4_block(config, "mtp.layers.0", 0, gr, layer_type = "indexed_attention"))
         self.last_kv_module_idx = len(self.modules) - 1
         self.mixer = gr("mtp.hyper_connection_mixer", "head", combine = False)
+        self.mixer.passthrough = True
         self.modules.append(self.mixer)
 
         self.caps.update({
@@ -436,9 +439,16 @@ class Qwen4MTPModel(Model):
     def default_load_params(self, max_chunk_size):
         return {}
 
+    def head_input(self, state: torch.Tensor, params: dict) -> torch.Tensor:
+        """(b, s, H*D) pre-mixer residual -> (b, s, D) FP16 mixer output for the lm_head."""
+        H, D = self.config.hc_count, self.config.hidden_size
+        x = state.to(self.mixer.device).float().view(*state.shape[:-1], H, D)
+        _, mixed = self.mixer._read(x, params)
+        return mixed.half()
+
     def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
         lm = self.target_lm_head()
-        logits = lm.forward(lm.prepare_for_device(state, params), params)
+        logits = lm.forward(lm.prepare_for_device(self.head_input(state, params), params), params)
         if params.get("export_draft_conf"):
             logits = logits[..., :self.attached_model().config.vocab_size]
             conf, ids = torch.max(logits, dim = -1)

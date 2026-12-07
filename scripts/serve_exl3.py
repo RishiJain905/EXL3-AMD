@@ -127,6 +127,9 @@ class Engine:
             narrow_gemm=getattr(args, 'narrow_gemm', None))
         self.record('native_optimizations', **native_options)
         sys.path.insert(0, str(args.source_dir))
+        # Spawned CPU MoE workers take the parent's sys.path (not PYTHONPATH); with the build
+        # directory on it they import this verified binary instead of JIT-building one
+        sys.path.insert(1, str(args.extension_dir))
         from exllamav3 import Config, Model, Cache, CacheLayer_quant, Tokenizer, Generator, Job, ArgmaxSampler
         from exllamav3.generator.sampler.presets import ComboSampler
         from quantlab.methods.exl3.compat import install, prepare_loaded_module
@@ -521,22 +524,35 @@ class Engine:
             thinking = True
         elif self.reasoning == 'off':
             thinking = False
+        effort = (template_kwargs or {}).get('reasoning_effort')
+        if effort is not None:
+            # A requested effort decides thinking unless the client also set enable_thinking
+            # (the template rejects a conflicting pair); 'off' disables it
+            thinking = effort != 'off'
         if template_kwargs and template_kwargs.get('enable_thinking') is not None:
             thinking = bool(template_kwargs['enable_thinking'])
         render_kwargs = {} if thinking is None else dict(enable_thinking=thinking)
+        if effort is not None:
+            render_kwargs['reasoning_effort'] = effort
         if messages is not None and any(isinstance(m.get('content'), list) for m in messages):
             from quantlab.methods.exl3.vision import prepare_images
             messages, decoded = prepare_images(messages, self.cfg,
                                                enabled=getattr(self, 'vision_enabled', False))
             images.extend(decoded)
         if messages is not None:
-            if tools is not None or tool_choice is not None:
-                from quantlab.tool_calls import prepare_tools
-                messages, exposed, policy = prepare_tools(messages, tools, tool_choice,
-                    parallel_tool_calls, self.tokenizer.hf_tokenizer.chat_template)
-                rendered = self.tokenizer.hf_render_chat_template(messages, tools=exposed, **render_kwargs)
-            else:
-                rendered = self.tokenizer.hf_render_chat_template(messages, **render_kwargs)
+            try:
+                if tools is not None or tool_choice is not None:
+                    from quantlab.tool_calls import prepare_tools
+                    messages, exposed, policy = prepare_tools(messages, tools, tool_choice,
+                        parallel_tool_calls, self.tokenizer.hf_tokenizer.chat_template)
+                    rendered = self.tokenizer.hf_render_chat_template(messages, tools=exposed, **render_kwargs)
+                else:
+                    rendered = self.tokenizer.hf_render_chat_template(messages, **render_kwargs)
+            except Exception as error:
+                # Template-raised request errors (e.g. an unsupported reasoning effort) are client errors
+                if type(error).__name__ in ('TemplateError', 'UndefinedError', 'TemplateRuntimeError'):
+                    raise ValueError(f'Chat template rejected the request: {error}') from error
+                raise
             template = self.tokenizer.hf_tokenizer.chat_template
             recognize_reasoning = ('<think>' in template and '</think>' in template
                                    or self.reasoning_format == 'deepseek')

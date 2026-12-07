@@ -132,20 +132,18 @@ def main() -> int:
         while len(out) < args.tokens:
             # 1. draft
             dprm = {"attn_mode": "flash_attn", "cache": dcache, "batch_shape": (1, ct), "past_len": dpast,
-                    "target_hidden": feed_hid.contiguous(), "qwen4_keep_premixer": True}
-            mixed = draft.forward(feed_tok, dprm)
+                    "target_hidden": feed_hid.contiguous()}
+            h = draft.forward(feed_tok, dprm)[:, -1:]                               # pre-mixer residual
             dpast += feed_tok.shape[1]
-            tok_q = pick(lm.forward(mixed[:, -1:].half(), {})[0, :, :V])
+            tok_q = pick(lm.forward(draft.head_input(h, dprm), {})[0, :, :V])
             drafts, qs = [tok_q[0].view(1, 1)], [tok_q[1]]
-            h = dprm["qwen4_premixer"][:, -1:].flatten(-2).half()
             for j in range(1, K):
                 dprm = {"attn_mode": "flash_attn", "cache": dcache, "batch_shape": (1, ct), "past_len": dpast + j - 1,
-                        "target_hidden": h, "qwen4_keep_premixer": True}
-                mixed = draft.forward(drafts[-1].cpu(), dprm)
-                tok_q = pick(lm.forward(mixed[:, -1:].half(), {})[0, :, :V])
+                        "target_hidden": h}
+                h = draft.forward(drafts[-1].cpu(), dprm)[:, -1:]
+                tok_q = pick(lm.forward(draft.head_input(h, dprm), {})[0, :, :V])
                 drafts.append(tok_q[0].view(1, 1))
                 qs.append(tok_q[1])
-                h = dprm["qwen4_premixer"][:, -1:].flatten(-2).half()
             d = torch.cat(drafts, dim = 1).cpu()                                     # (1, K)
             # 2. verify
             vin = torch.cat([feed_tok[:, -1:], d], dim = 1)                          # [t0, d1 .. dK]

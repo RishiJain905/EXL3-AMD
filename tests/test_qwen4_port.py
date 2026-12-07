@@ -232,6 +232,22 @@ class NgramSourceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             st.rewind(1, 2, 1)                                            # no recorded forward left
 
+    def test_ple_state_stash_round_trip(self):
+        from types import SimpleNamespace
+        from exllamav3.modules.arch_specific.qwen4 import Qwen4PLELayerState
+        ple = SimpleNamespace(hash = SimpleNamespace(ngram_size = 3, eos = 99), conv_kernel_size = 4,
+                              dilation = 3, hc_count = 2, hidden_size = 4)
+        st = Qwen4PLELayerState(SimpleNamespace(ple = ple), max_batch_size = 2, max_history = 0, cache_id = 0)
+        st.alloc("cpu")
+        st.conv[0] = torch.randn(st.conv_len, st.width)
+        st.tokens[0] = torch.tensor([3, 4])
+        saved = st.stash(0)
+        conv0, tok0 = st.conv[0].clone(), st.tokens[0].clone()
+        st.clear(0)
+        self.assertFalse(torch.equal(st.conv[0], conv0))
+        st.unstash(1, saved)                                              # restore into another slot
+        self.assertTrue(torch.equal(st.conv[1], conv0) and torch.equal(st.tokens[1], tok0))
+
     def test_numpy_ngram_hash_matches_torch_reference(self):
         h = self.q.Qwen4NgramHash(vocab_size = 248320, ngram_size = 3, heads_per_ngram = 8,
                                   base = 20000003, ple_layer_index = 0, seed = 1234, eos = 248044)

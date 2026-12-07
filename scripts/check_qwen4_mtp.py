@@ -76,8 +76,8 @@ def main() -> int:
             for p0 in range(0, T, args.chunk):
                 prm = {"attn_mode": "flash_attn", "cache": dcache, "batch_shape": (1, ct), "past_len": p0,
                        "target_hidden": shifted[:, p0:p0 + args.chunk].contiguous()}
-                mixed = draft.forward(ids[:, p0:p0 + args.chunk], prm)
-                dlog.append(lm.forward(mixed.half(), {}).float()[0].cpu())
+                state = draft.forward(ids[:, p0:p0 + args.chunk], prm)
+                dlog.append(lm.forward(draft.head_input(state, prm), {}).float()[0].cpu())
             V = cfg.vocab_size
             d_arg = torch.cat(dlog)[:, :V].argmax(-1)
             t_arg = torch.cat(tlog)[:, :V].argmax(-1)

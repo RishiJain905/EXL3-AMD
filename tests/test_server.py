@@ -518,6 +518,21 @@ class ValidationTests(ServerTestBase):
         self.assertEqual(call["sampling"]["temperature"], 0.7)
         self.assertEqual(call["sampling"]["seed"], 7)
         self.assertEqual(call["template_kwargs"], {"enable_thinking": True})
+        for body, want in (
+                ({"reasoning_effort": "low"}, {"reasoning_effort": "low"}),
+                ({"chat_template_kwargs": {"reasoning_effort": "off"}}, {"reasoning_effort": "off"}),
+                ({"reasoning_effort": "xhigh", "chat_template_kwargs": {"enable_thinking": True,
+                                                                        "reasoning_effort": "xhigh"}},
+                 {"enable_thinking": True, "reasoning_effort": "xhigh"})):
+            h = Harness(json.dumps({"messages": [{"role": "user", "content": "hi"}], **body}).encode())
+            await run_app(app, make_scope("/v1/chat/completions"), h)
+            self.assertEqual(status_of(h), 200, json_of(h))
+            self.assertEqual(eng.prepare_calls[-1]["template_kwargs"], want)
+        for body in ({"reasoning_effort": 3}, {"reasoning_effort": "High!"},
+                     {"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "high"}}):
+            h = Harness(json.dumps({"messages": [{"role": "user", "content": "hi"}], **body}).encode())
+            await run_app(app, make_scope("/v1/chat/completions"), h)
+            self.assertEqual(status_of(h), 400, json_of(h))
 
     async def test_invalid_json_400(self):
         status, payload = await self._post("/v1/chat/completions", b"{not json")

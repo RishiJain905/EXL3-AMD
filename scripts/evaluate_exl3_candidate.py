@@ -314,6 +314,9 @@ def main():
             packed_prefill=getattr(args, 'packed_prefill', None), mlp_pair=getattr(args, 'mlp_pair', None),
             narrow_gemm=getattr(args, 'narrow_gemm', None))
         sys.path.insert(0, str(args.source_dir))
+        # Spawned CPU MoE workers take the parent's sys.path (not PYTHONPATH); with the build
+        # directory on it they import this verified binary instead of JIT-building one
+        sys.path.insert(1, str(args.extension_dir))
         from exllamav3 import Config, Model, Cache, CacheLayer_quant, Tokenizer, Generator, Job, ArgmaxSampler
         from quantlab.methods.exl3.compat import install, prepare_loaded_module
         from quantlab.methods.exl3.decode_diagnostics import prepare_decode_fusions, profile_modules

@@ -102,6 +102,18 @@ def main(argv=None):
         rows = raw_runtime['native_smallm_max_rows']
         if isinstance(rows, bool) or not isinstance(rows, int) or rows not in VALID_ROWS:
             p.error(f'Invalid source config {args.source}: [runtime] native_smallm_max_rows must be 3, 5 or 9')
+    architectures = raw_runtime.get('architectures', {})
+    if not isinstance(architectures, dict):
+        p.error(f'Invalid source config {args.source}: [runtime.architectures] must be a table')
+    for arch, override in architectures.items():
+        if not isinstance(override, dict) or not all(
+                isinstance(override.get(key), str) and override[key] for key in ('extension_dir', 'extension_sha256')):
+            p.error(f'Invalid source config {args.source}: [runtime.architectures."{arch}"] needs '
+                    'extension_dir and extension_sha256 strings')
+        arch_digest = override['extension_sha256']
+        if len(arch_digest) != 64 or any(char not in string.hexdigits for char in arch_digest):
+            p.error(f'Invalid source config {args.source}: [runtime.architectures."{arch}"] '
+                    'extension_sha256 must be 64 hex characters')
     try:
         lines = ['[execution]',
                  f'allow_backend_probes = {_toml_value(allow_probes)}',
@@ -116,6 +128,10 @@ def main(argv=None):
         for key in RUNTIME_KEYS:
             if key in raw_runtime:
                 lines.append(f'{key} = {_toml_value(raw_runtime[key])}')
+        for arch, override in architectures.items():
+            lines.extend(('', f'[runtime.architectures.{_toml_value(arch)}]',
+                          f'extension_dir = {_toml_value(override["extension_dir"])}',
+                          f'extension_sha256 = {_toml_value(override["extension_sha256"])}'))
         lines.append('')
         body = '\n'.join(lines)
         tomllib.loads(body)

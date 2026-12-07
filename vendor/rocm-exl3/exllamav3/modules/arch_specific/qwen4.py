@@ -103,6 +103,9 @@ class Qwen4GatedResidual(Module):
         self.norm_w = None
         self.inject_w8 = None
         self.native = False
+        # MTP draft mixer: forward() returns its input (the pre-mixer residual, flattened, FP16)
+        # so the generator chains drafts on it; the draft's head_input() mixes for the head
+        self.passthrough = False
 
     @override
     def optimizer_targets(self):
@@ -203,6 +206,8 @@ class Qwen4GatedResidual(Module):
         # The MTP head consumes the 8192-wide pre-mixer residual of the last trunk layer
         if params.get("qwen4_keep_premixer"):
             params["qwen4_premixer"] = x
+        if self.passthrough:
+            return x.flatten(-2).half()
         # MTP drafting: the verifier asks for this site's input (the 8192-wide pre-mixer residual)
         if self.key in params.get("export_state_norm_keys", ()):
             states = params.get("export_states")
@@ -620,7 +625,8 @@ class Qwen4PLELayerState:
         self.tokens[slot].copy_(keep[-self.tokens.shape[1]:])
 
     def stash(self, slot, position: int = 0):
-        return self.tokens[slot].clone(), self.conv[slot].cpu()
+        # copy = True: on a CPU state .cpu() would alias the slot, and a later clear() would wipe it
+        return self.tokens[slot].clone(), self.conv[slot].to("cpu", copy = True)
 
     def unstash(self, slot, stashed, position: int = 0):
         t, c = stashed
@@ -1112,7 +1118,11 @@ class Qwen4QSA(Module):
     # ---- cache
 
     def cache_layer_type(self, requested_type, requested_kwargs):
-        # K/V plus the raw indexer-key plane, fp16/fp32; quantized KV for this layer is later work
+        # K/V plus the raw indexer-key plane, fp16/fp32; quantized KV for this layer is later work.
+        # Refuse a quantized request instead of silently storing fp16 under a quantized label
+        if requested_type is not None and not issubclass(requested_type, CacheLayer_fp16):
+            raise ValueError("Qwen4 QSA attention supports only an f16 KV cache (got "
+                             f"{requested_type.__name__})")
         return Qwen4QSACacheLayer, {}
 
     def _cache_layer(self, params: dict):

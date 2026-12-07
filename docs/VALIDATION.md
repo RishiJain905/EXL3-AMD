@@ -1,6 +1,69 @@
 # Release validation
 
-## Qwen4 Phase 5: MTP speculative decoding: 2026-12-08
+## Qwen4 Phase 6: memory fallbacks and serving: 2026-12-07
+
+Model `.runtime/qwen4-convert/p1-mtp-out`, RX 7800 XT (gfx1101), WSL ROCm 7.2, build
+`qwen4-ops-v2` (SHA-256 `699f5a3d...cdae`).
+
+**Per-architecture native build.** `[runtime.architectures."<architecture>"]` in the
+installation names an `extension_dir` / `extension_sha256` used when the model's `config.json`
+lists that architecture (`launch_runtime.select_extension`; registration validates and carries
+the tables). The local installation maps `Qwen4MoeForConditionalGeneration` to `qwen4-ops-v2`.
+The default build (opt-v3, Inkling2 and every other model) is unchanged. `run.py generate` on
+Qwen4: 40.6 tok/s on the default build, 55.8 on `qwen4-ops-v2`.
+
+**MTP in the generator and server.** The MTP draft now returns its own pre-mixer residual (the
+mixer is a pass-through in `forward`), which the generator feeds back as the next draft's
+`target_hidden`. `Qwen4MTPModel.head_input` applies the MTP mixer before the target's head
+(`sample_from_state`, and `spec_sampling.SpecRound` for drafts that define it). `run.py
+generate --mtp 2`: 74.9 tok/s (55.8 without MTP).
+
+**Serving** (`scripts/check_qwen4_serving.py` against `run.py serve -c 8192 --mtp 2
+--prefix-cache on`): all checks PASS.
+- `reasoning_effort` `off` gives "391" with no reasoning.
+- `low` splits `reasoning_content` and gives the same answer.
+- `medium`, which the Qwen4 template rejects, returns 400.
+- A sampled stream (temperature 0.7, top-k 20, top-p 0.95) completes.
+- Prefix reuse: the second request sharing a 684-token prefix reports 512 cached tokens. Time to first token drops from 0.57 to 0.23 s; decode is 73 tok/s.
+- With the prefix cache off, the answers are equivalent but not identical, as uncached runs already vary from run to run (multi-row MoE).
+- The PLE state stash now copies (`to("cpu", copy = True)`): on a CPU state, `.cpu()` aliased the slot. The new unit test `test_ple_state_stash_round_trip` covers it.
+
+**Context capacity** (load-time allocation, `generate`, `--gpu-memory-fraction 0.94`):
+
+| Context | MTP | Allocated after load | Outcome |
+| --- | --- | --- | --- |
+| 32768 | 2 | 15.53 GB | short prompt PASS (98.9 tok/s) |
+| 40960 | 2 | 15.77 GB | stopped by the adapter guard (`--max-gpu-memory-fraction 0.98`) |
+| 40960 | 0 | 15.07 GB | PASS, 59.1 tok/s |
+| 49152 | 0 | 15.29 GB | PASS, 53.5 tok/s |
+
+- Cache cost is 29.6 KB per token. Each of the 10 QSA layers and the MTP layer holds FP16 K/V (2,048 B), FP32 raw indexer keys (512 B) and FP32 pooled keys (128 B).
+- The MTP layer adds about 0.7 GB.
+- The binding limit is the whole adapter, not PyTorch's cap. Of 16.96 GB dedicated, the desktop used 0.42 GB and the HIP runtime about 0.6 GB on top of PyTorch's reserve.
+- A 30,731-token prompt at `-c 32768 --mtp 2` was stopped by the adapter guard during prefill (16.74 GB in use).
+- At the defaults (0.90 / 0.95), plan on roughly 16k tokens with MTP and about 40k without it.
+- Quantized KV is not implemented for the QSA layers. `--cache-type q8` and similar are now refused with a clear error instead of silently storing FP16.
+
+**CPU expert offload.** `--moe-cpu-split K` (tail K experts per layer on the CPU worker, with dynamic hot/cold placement) failed for every model launched through `run.py`. The spawned worker takes the parent's `sys.path`, which lacked the build directory, so it tried a JIT build. The backend scripts now put the extension directory on `sys.path`. Qwen4 output stays coherent.
+
+| `--moe-cpu-split` | MTP | Allocated (4k ctx) | Decode (400 tokens) |
+| --- | --- | --- | --- |
+| 0 | 0 | 14.08 GB | 56.5 tok/s |
+| 16 | 0 | 13.32 GB | 31.4 tok/s |
+| 32 | 0 | 12.57 GB | 28.7 tok/s |
+| 64 | 0 | 11.06 GB | 26.4 tok/s |
+| 32 | 2 | 13.12 GB | 21.9 tok/s |
+
+The cost is mostly fixed per layer, not per offloaded expert: even 16 experts costs about 45%. Offload is a memory fallback for longer contexts or smaller cards, not a speedup. MTP does not help on top of it.
+
+**Tests.** Host unit suite: 934 tests OK (89 skipped). Qwen4 unit tests in WSL: 20 OK.
+
+**Limits.**
+- Context limits are environment-dependent: other GPU users on the Windows desktop lower them.
+- The prefix-cache comparison is a single prompt pair.
+- Offload speed was measured at 4k context on one prompt.
+
+## Qwen4 Phase 5: MTP speculative decoding: 2026-12-07
 
 **MTP weights.** The checkpoint carries the MTP layer (31 `mtp.*` tensors, 0.859 B parameters,
 in shards 31-33). It is one QSA decoder layer with gated-residual sites and MoE, plus input
@@ -68,7 +131,7 @@ plain, -0.51 speculative.
 is quantized without calibration. Speculative output is equivalent in quality, not identical,
 to single-row decoding.
 
-## Qwen4 Phase 4 exit: 2026-12-08
+## Qwen4 Phase 4 exit: 2026-12-07
 
 - **Fused norm + RoPE verified on real weights.** `check_qwen4_qsa_sparse.py --compare rope`
   runs every QSA layer through both paths on the same input during decode and counts the
@@ -97,7 +160,7 @@ to single-row decoding.
   the input rotation into the split-K dot kernel would remove one kernel per call, but changes
   the inherited GEMV that every model uses at one row.
 
-## Qwen4 Phase 4, step 2: fused QSA norm + RoPE below the index budget: 2026-12-08
+## Qwen4 Phase 4, step 2: fused QSA norm + RoPE below the index budget: 2026-12-07
 
 On the dense QSA path (sequence within the 2048-token budget) the q/k RMSNorms and the partial
 NeoX RoPE were about ten PyTorch ops per layer, and the indexer query's norm and RoPE were
@@ -123,7 +186,7 @@ A first version of the change never ran (the projections emit FP32 and the dtype
 back; the stored norm weights are FP32), which a call count and the unchanged decode logits
 showed; the numbers above are from the active path.
 
-## Qwen4 Phase 4, step 1: decode-graph ceiling and where the GPU time goes: 2026-12-08
+## Qwen4 Phase 4, step 1: decode-graph ceiling and where the GPU time goes: 2026-12-07
 
 Phase 4 was scoped as capturing the decode step in a HIP graph, on the premise that eager
 decode is launch-bound. Measured on the Phase 3 exit build (`qwen4-ops-v2`, 166-token context,
@@ -157,7 +220,7 @@ one decode position; experiment scripts in `.runtime/exp_graph_*.py`, `exp_block
 The capture refactor is deferred: about 3% does not justify making every module
 capture-safe now. Phase 4 instead targets the measured GPU time, starting with QSA's glue.
 
-## Qwen4 Phase 3 exit: 2026-12-08
+## Qwen4 Phase 3 exit: 2026-12-07
 
 Sweep on Qwen4's default library `qwen4-ops-v2` (SHA-256 `699f5a3d...cdae`), converted profile-1
 model, RX 7800 XT / gfx1101, WSL.
@@ -210,7 +273,7 @@ MoE epilogues. Decode is still launch-bound eager PyTorch (Phase 4 captures the 
 beyond 4k context are not measured. The engram prewarm holds about 12 GB of WSL page cache
 (reclaimable inside WSL; Windows sees the VM holding it).
 
-## Qwen4 Phase 3 step 8: reproducibility and the deterministic mode: 2026-12-08
+## Qwen4 Phase 3 step 8: reproducibility and the deterministic mode: 2026-12-07
 
 - **Single-token decode is reproducible.** Two separate processes decoding systems (134
   tokens) and coding (166) token by token give bitwise-identical logits (max difference 0.0).
@@ -226,7 +289,7 @@ beyond 4k context are not measured. The engram prewarm holds about 12 GB of WSL 
   101.5 s against 73.2 s for the three prompts including a ~40 s load, so prefill about 1.8x
   slower. Off by default; for validation and reproducible runs.
 
-## Qwen4 Phase 3 decode, step 7: QSA past the index budget (pooled-key plane, gathered decode): 2026-12-08
+## Qwen4 Phase 3 decode, step 7: QSA past the index budget (pooled-key plane, gathered decode): 2026-12-07
 
 Past the 2048-token index budget, every QSA decode step re-pooled all N / 4 groups of raw
 indexer keys (gather, mean, norm, RoPE) and attended over all N tokens with a mask. Now:

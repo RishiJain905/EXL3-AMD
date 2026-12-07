@@ -191,11 +191,11 @@ inference measurements.
 | Flag | Available values | What to try or expect |
 | --- | --- | --- |
 | `--mtp` | Integers `0`-`8` | Start with `1`, `2`, `4`. Higher depth can help when drafts are accepted, but can also slow decoding. `0` disables MTP. Use `--spec-type draft-dspark` for Inkling-2-Mini's DSpark drafter (defaults to 3, up to 7). |
-| `--moe-cpu-split` | Integers `0`-`1024` | Offload tail `K` routed experts per MoE layer onto the CPU worker (overlapped with GPU experts). Mutually exclusive with `-ncmoe` / `--cpu-moe`. |
+| `--moe-cpu-split` | Integers `0`-`1024` | Offload tail `K` routed experts per MoE layer onto the CPU worker (overlapped with GPU experts). Mutually exclusive with `-ncmoe` / `--cpu-moe`. Hot/cold placement is dynamic: often-routed experts move to the GPU. A memory fallback, not a speedup: on Qwen4 (RX 7800 XT) `16` frees ~0.75 GB at 31 tok/s and `64` frees ~2.9 GB at 26 tok/s, against 57 tok/s fully on the GPU. |
 | `--draft-confidence` | Greater than `0`, less than `1` | Try `0.6` with positive MTP depth for adaptive drafting. Omit for fixed depth. Conflicts with GPU drafting and shortlists. |
 | `-b` / `--prefill-chunk` | `256`-`8192`, multiples of `256` | Compare `512`, `1024`, `2048`. Larger chunks use more temporary VRAM. `1024` is the measured balanced choice. |
 | `-c` / `--ctx-size` | At least `1024`, multiples of `256` | Examples: `8192`, `16384`, `32768`. Must fit model limits and available memory. Larger capacity does not inherently improve speed. |
-| `--cache-type` | `f16`, `q8`, `q6`, `q5`, `q4`, experimental `aster5` | Trades cache memory, precision and performance. Keep MiMo's rowwise profile on `f16`. |
+| `--cache-type` | `f16`, `q8`, `q6`, `q5`, `q4`, experimental `aster5` | Trades cache memory, precision and performance. Keep MiMo's rowwise profile on `f16`. Qwen4 supports only `f16` (quantized requests are refused). |
 | `-ctk`, `-ctv` | Same cache choices | Set K/V precision separately. Both must be quantized or both `f16`; `aster5` requires both sides. |
 | `--prefix-cache` | `off`, `on` | `on` can greatly reduce repeated-prefix prefill in ongoing conversations. Earlier 30K testing showed fresh-versus-cached output differences, so it remains optional. |
 | `--gpu-memory-fraction` | Greater than `0`, less than `1`; default `0.90` | Changes PyTorch's VRAM allowance. It does not limit GPU compute or bandwidth. |

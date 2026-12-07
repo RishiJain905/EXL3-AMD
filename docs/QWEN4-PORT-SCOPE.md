@@ -225,7 +225,7 @@ UD-Q4_K_XL 0.0375 / 93.2%.
 
 ### Phase 3: native decode kernels (gfx1101)
 
-**Status: done 2026-12-08** (docs/VALIDATION.md, Phase 3 steps 1-8 and exit). Decode 23-25 ->
+**Status: done 2026-12-07** (docs/VALIDATION.md, Phase 3 steps 1-8 and exit). Decode 23-25 ->
 ~50 tok/s at 166 tokens, ~16.5 -> ~41 tok/s at 4k, KLD within the Phase 2 ranges. Left for
 later: a native QSA sparse attention kernel and folding the HC inject into epilogues.
 
@@ -240,7 +240,7 @@ validator against the CPU reference.
    - a gathered-GQA sparse attention kernel (16Q/2KV × 256, up to 2051 keys, sigmoid output gate);
    - a page-major cache layer type with a `k_idx` plane.
 
-   Status 2026-12-08: pooled-key plane in the cache, selection from it, gathered
+   Status 2026-12-07: pooled-key plane in the cache, selection from it, gathered
    single-token decode past the budget, and the native paged kernels below the
    budget (PyTorch ops; no new attention kernel yet). long_code decode 36 -> 42 tok/s.
    At ≤ 2051 tokens the existing dense attention path is exact. KV starts at
@@ -292,7 +292,7 @@ validator against the CPU reference.
    grow that to assistant KLD 0.015-0.019 between runs (docs/VALIDATION.md,
    Phase 2). An opt-in ordered accumulation (Qwen4 only; Inkling2 keeps its path)
    would make runs reproducible and the validation numbers sharper.
-   Done 2026-12-08 as `EXL3_QWEN4_DETERMINISTIC=1`: multi-row MoE forwards run row by row
+   Done 2026-12-07 as `EXL3_QWEN4_DETERMINISTIC=1`: multi-row MoE forwards run row by row
    through the single-row path, which is bitwise reproducible (prefill ~1.8x slower).
    Single-token decode is reproducible without it.
 
@@ -303,11 +303,11 @@ identity.
 
 ### Phase 4: decode step graph
 
-**Status: closed 2026-12-08** (docs/VALIDATION.md, Phase 4 steps 1-2 and exit). Decode
+**Status: closed 2026-12-07** (docs/VALIDATION.md, Phase 4 steps 1-2 and exit). Decode
 49.7 -> ~57 tok/s at 166 tokens (fused QSA norm + RoPE); whole-step capture deferred (~3%
 measured); the one-row EXL3 linear fixed cost is the next lever.
 
-**Measured 2026-12-08** (docs/VALIDATION.md, Phase 4 step 1): after Phase 3 the eager step
+**Measured 2026-12-07** (docs/VALIDATION.md, Phase 4 step 1): after Phase 3 the eager step
 is no longer launch-bound. A captured step replays in 17.4 ms against 18.0 ms eager (~3%), and
 a dispatch costs 2-3 us on the GPU. The work below is kept for later; Phase 4 targets GPU
 time first (fused QSA norm + RoPE, narrow-shape EXL3 GEMVs for the HC projections).
@@ -329,7 +329,7 @@ see the TQ bench notes); launch count and host gap from
 
 ### Phase 5: speculative decoding
 
-**Status: done 2026-12-08** (docs/VALIDATION.md, Phase 5): MTP layer quantized (side model,
+**Status: done 2026-12-07** (docs/VALIDATION.md, Phase 5): MTP layer quantized (side model,
 `p1-mtp-out`), `Qwen4MTPModel` in the engine, PLE rollback, standalone speculative loop.
 Greedy 1.30-1.54x (K = 2 best, ~73-79 tok/s at short context), sampling 1.22-1.54x. Generator
 integration is part of Phase 6.
@@ -369,6 +369,16 @@ Until these exist, Phase 1 torch code covers prefill. Speed work on prefill
 comes after decode.
 
 ### Phase 6: memory fallbacks and serving
+
+**Status: done 2026-12-07** (docs/VALIDATION.md, Phase 6).
+- Qwen4 picks its own build per architecture.
+- MTP runs in the generator and server: `--mtp 2` is about 75 tok/s.
+- `reasoning_effort` is supported.
+- The prefix cache covers PLE/GDN state.
+- Per-expert CPU offload with dynamic hot/cold placement works for Qwen4 (after a worker import fix), but costs 45-55% decode speed.
+- Capacity at the default memory fractions is about 16k tokens with MTP and 40k without.
+
+Open: quantized or narrower QSA cache planes for long context, and the per-layer overhead of the CPU split.
 
 - Per-expert hot-set placement for CPU offload, extending the current
   per-layer visit ordering. Routing over 256 experts is skewed, so a VRAM

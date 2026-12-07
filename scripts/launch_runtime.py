@@ -78,6 +78,37 @@ def local_path(value):
     return path if path.is_absolute() else ROOT / path
 
 
+def select_extension(runtime, model_dir):
+    """Per-architecture native build. An installation may name, under
+    [runtime.architectures."<architecture>"], an extension_dir and extension_sha256 that replace
+    the default build when the model's config.json lists that architecture (e.g. a build with a
+    model's own kernels, while every other model keeps the registered default). Returns the
+    matched architecture, or None. Raises ValueError on an invalid override."""
+    overrides = runtime.get('architectures')
+    if not overrides:
+        return None
+    if not isinstance(overrides, dict):
+        raise ValueError('[runtime.architectures] must be a table')
+    try:
+        archs = json.loads((Path(str(model_dir)) / 'config.json').read_text(encoding='utf-8')).get('architectures') or []
+    except (OSError, ValueError):
+        return None
+    for arch in archs:
+        override = overrides.get(arch)
+        if override is None:
+            continue
+        if not isinstance(override, dict) or not all(
+                isinstance(override.get(key), str) and override[key] for key in ('extension_dir', 'extension_sha256')):
+            raise ValueError(f'[runtime.architectures."{arch}"] needs extension_dir and extension_sha256 strings')
+        digest = override['extension_sha256']
+        if len(digest) != 64 or any(c not in '0123456789abcdefABCDEF' for c in digest):
+            raise ValueError(f'[runtime.architectures."{arch}"] extension_sha256 must be 64 hex characters')
+        runtime['extension_dir'] = override['extension_dir']
+        runtime['extension_sha256'] = digest
+        return arch
+    return None
+
+
 @contextmanager
 def lease(path, run):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,6 +547,12 @@ def main():
         runtime['candidate'] = model if model.startswith('/') or (len(model) > 1 and model[1] == ':') else args.model.resolve()
     elif is_installation or 'candidate' not in runtime:
         p.error('Requires -m MODEL_DIRECTORY with model-free runtime metadata')
+    try:
+        extension_arch = select_extension(runtime, runtime['candidate'])
+    except ValueError as error:
+        p.error(f'Invalid runtime metadata {config_path}: {error}')
+    if extension_arch:
+        print(f'Native build for {extension_arch}: {runtime["extension_dir"]}', file=sys.stderr)
     for key in ('python','sdk','torch_lib','hsa_preload','source_dir','extension_dir','candidate'):
         runtime[key] = linux_path(runtime[key])
     if args.mode == 'serve':
