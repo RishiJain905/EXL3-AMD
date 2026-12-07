@@ -1,5 +1,65 @@
 # Release validation
 
+## Qwen4 Phase 4, step 2: fused QSA norm + RoPE below the index budget: 2026-12-08
+
+On the dense QSA path (sequence within the 2048-token budget) the q/k RMSNorms and the partial
+NeoX RoPE were about ten PyTorch ops per layer, and the indexer query's norm and RoPE were
+computed although dense attention does not use them. Now:
+
+- `ext.rope` (the fused norm + RoPE kernel of standard Attention layers) normalises q and k with
+  the raw BF16 norm weights plus `norm_constant_bias` 1 (the stored FP32 weights are used as BF16
+  only when that conversion is exact, checked per tensor at load), rotates the first 64 of 256
+  dims, and reads positions from the device sequence lengths. Its inputs are FP16, so q/k are
+  rounded before the norm rather than after it. `EXL3_QWEN4_QSA_FUSED_ROPE=0` restores the
+  PyTorch ops.
+- The indexer query is computed only on the sparse path.
+
+Checks: cache checks pass (tiny checkpoint and its EXL3 conversion; per-layer comparison against
+the uncached PyTorch path); `check_qwen4_qsa_sparse.py` identical selections, worst 3.4e-4.
+35B KLD against BF16, assistant positions, 128-token prefill: coding 0.025, math 0.011, systems
+0.071, tool_call 0.029, multilingual 0.071, long_code 0.082. Token-by-token decode: systems
+0.077, coding 0.027 (against the previous decode: assistant KLD 0.008-0.011, the rounding
+change). QSA 5.6-5.8 -> 4.0 ms per token (profiled). Decode at 166 tokens, interleaved
+off/on/off/on: 49.6, 54.9, 50.1, 55.0 tok/s.
+
+A first version of the change never ran (the projections emit FP32 and the dtype guard fell
+back; the stored norm weights are FP32), which a call count and the unchanged decode logits
+showed; the numbers above are from the active path.
+
+## Qwen4 Phase 4, step 1: decode-graph ceiling and where the GPU time goes: 2026-12-08
+
+Phase 4 was scoped as capturing the decode step in a HIP graph, on the premise that eager
+decode is launch-bound. Measured on the Phase 3 exit build (`qwen4-ops-v2`, 166-token context,
+one decode position; experiment scripts in `.runtime/exp_graph_*.py`, `exp_block_split.py`,
+`exp_qsa_split.py`):
+
+- **Ceiling.** Modules after the CPU-resident token embedding, captured unchanged and
+  replayed: 17.4 ms per step against 18.0 ms eager (PLE left out of both; the PLE's host
+  hashing and its host-indexed conv state are the only capture blockers, besides the CPU
+  embedding). A full graph would save about 3%.
+- **Dispatch cost.** A trivial kernel costs 2.1-3.0 us on the GPU, eager or replayed, so the
+  ~17 ms is kernel execution, not launch overhead. An empty graph replays in 0.7 us, but a
+  graph holding a few small kernels pays a fixed submission latency of roughly 20-30 us per
+  replay, so small pieces were timed with 20 copies per graph.
+- **GPU time per call** (net):
+
+| Part | GPU time | Calls per token |
+|---|---:|---:|
+| GDN block (2 HC sites, GDN, MoE) | 333 us | 30 |
+| QSA block (2 HC sites, QSA, MoE) | 551 us | 10 |
+| QSA attention, short context | 318 us (projections 121; four norms ~80, three RoPEs ~86, cos/sin 16, cache write 19, paged attention 25) | 10 |
+| GDN attention | 100 us (projections 74) | 30 |
+| MoE | 104 us (shared expert 35) | 40 |
+| HC mix (norm, down, silu, up, mix, inject) | 52 us (down 20, up 12) | 81 |
+| HC residual write | 4.4 us | 80 |
+
+  The weight read per token is about 1.9 GB, about 3 ms at the card's bandwidth, so the
+  remaining time is kernel efficiency: unfused PyTorch glue in QSA, and EXL3 GEMVs on narrow
+  shapes (the HC down projection, 8192 -> 256 at 6 bits, reads 1.6 MB in 20 us).
+
+The capture refactor is deferred: about 3% does not justify making every module
+capture-safe now. Phase 4 instead targets the measured GPU time, starting with QSA's glue.
+
 ## Qwen4 Phase 3 exit: 2026-12-08
 
 Sweep on Qwen4's default library `qwen4-ops-v2` (SHA-256 `699f5a3d...cdae`), converted profile-1

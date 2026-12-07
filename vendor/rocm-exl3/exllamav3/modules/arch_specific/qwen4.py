@@ -905,6 +905,19 @@ class Qwen4QSA(Module):
         self.k_norm = _load_1p(self.config, f"{self.key}.k_norm.weight", device)
         self.idx_q_norm = _load_1p(self.config, f"{self.key}.indexer.q_layernorm.weight", device)
         self.idx_k_norm = _load_1p(self.config, f"{self.key}.indexer.k_layernorm.weight", device)
+        # Raw q/k norm weights for the fused norm + RoPE kernel (ext.rope adds the 1 as its
+        # norm_constant_bias); only kept when stored as FP16/BF16, which the kernel reads
+        self.q_norm_raw = self.config.stc.get_tensor(f"{self.key}.q_norm.weight", device, allow_bf16 = True, no_defer = True)
+        self.k_norm_raw = self.config.stc.get_tensor(f"{self.key}.k_norm.weight", device, allow_bf16 = True, no_defer = True)
+        # Stored FP32 (widened from the BF16 checkpoint): use a BF16 copy when that is exact
+        def narrow(w):
+            if w.dtype == torch.float:
+                wb = w.bfloat16()
+                return wb if torch.equal(wb.float(), w) else None
+            return w if w.dtype in (torch.half, torch.bfloat16) else None
+        self.q_norm_raw, self.k_norm_raw = narrow(self.q_norm_raw), narrow(self.k_norm_raw)
+        if self.q_norm_raw is None or self.k_norm_raw is None or self.k_norm_raw.dtype != self.q_norm_raw.dtype:
+            self.q_norm_raw = self.k_norm_raw = None
         self.inv_freq = 1.0 / (self.rope_theta ** (
             torch.arange(0, self.rot_dim, 2, dtype = torch.float, device = device) / self.rot_dim))
         for cl in self.cache_layers:
@@ -916,6 +929,7 @@ class Qwen4QSA(Module):
         for cl in self.cache_layers:
             cl.free()
         self.q_norm = self.k_norm = self.idx_q_norm = self.idx_k_norm = self.inv_freq = None
+        self.q_norm_raw = self.k_norm_raw = None
 
     @override
     def get_tensors(self):
@@ -1035,12 +1049,10 @@ class Qwen4QSA(Module):
             assert past[0] == 0 or b == 1, "uncached Qwen4QSA with an offset expects one sequence"
 
         qg = self.q_proj.forward(x, params).view(b, s, nq, 2 * hd)
-        q, gate = qg[..., :hd], qg[..., hd:].reshape(b, s, nq * hd)
-        q = _rms_1p(q, self.q_norm, self.rms_norm_eps)
-        k = _rms_1p(self.k_proj.forward(x, params).view(b, s, nkv, hd), self.k_norm, self.rms_norm_eps)
+        q_raw, gate = qg[..., :hd], qg[..., hd:].reshape(b, s, nq * hd)
+        k_raw = self.k_proj.forward(x, params).view(b, s, nkv, hd)
         v = self.v_proj.forward(x, params).view(b, s, nkv, hd)
         qk = self.index_qk_proj.forward(x, params)
-        q_idx = _rms_1p(qk[..., :nI * dI].view(b, s, nI, dI), self.idx_q_norm, self.rms_norm_eps)
         k_idx = qk[..., nI * dI:].float()                                         # (b, s, dI) raw
 
         # Dense native path: while every sequence fits the index budget, the selection is plain
@@ -1050,16 +1062,31 @@ class Qwen4QSA(Module):
         # EXL3_QWEN4_QSA_NATIVE_DENSE=0 keeps the PyTorch path (diagnostic override).
         if (layer is not None and max(past) + s <= self.index_budget
                 and os.environ.get("EXL3_QWEN4_QSA_NATIVE_DENSE", "1") != "0"):
-            qr, kr = [], []
             for bi in range(b):
-                p0 = past[bi]
-                tok = torch.arange(p0, p0 + s, device = x.device)
-                cos, sin = self._cos_sin(tok)
-                qr.append(_rope(q[bi], cos, sin))
-                kr.append(_rope(k[bi], cos, sin))
-                self._write_cache(layer, block_table[bi], p0, s, k_idx[bi])
+                self._write_cache(layer, block_table[bi], past[bi], s, k_idx[bi])
+            # The indexer query is not needed here: below the budget the selection is causal
+            # Fused q/k RMSNorm (1 + w) + partial NeoX RoPE in one kernel (positions from the
+            # device sequence lengths). EXL3_QWEN4_QSA_FUSED_ROPE=0 keeps the PyTorch ops.
+            if (self.q_norm_raw is not None
+                    and os.environ.get("EXL3_QWEN4_QSA_FUSED_ROPE", "1") != "0"):
+                # The kernel takes FP16 q/k (the projections emit FP32): rounded before the norm
+                # instead of after it, as the dense path rounds its outputs anyway
+                qin = q_raw.half().contiguous()
+                kin = k_raw.half().contiguous()
+                qn, kn = torch.empty_like(qin), torch.empty_like(kin)
+                ext.rope(qin, qn, kin, kn, self.inv_freq, 0,
+                         get_for_device(params, "cache_seqlens", self.device), None,
+                         2, 1.0, self.q_norm_raw, self.k_norm_raw, self.rms_norm_eps, 1.0, 0.0, 1, 1, 0)
+            else:
+                qr, kr = [], []
+                for bi in range(b):
+                    tok = torch.arange(past[bi], past[bi] + s, device = x.device)
+                    cos, sin = self._cos_sin(tok)
+                    qr.append(_rope(_rms_1p(q_raw[bi], self.q_norm, self.rms_norm_eps), cos, sin))
+                    kr.append(_rope(_rms_1p(k_raw[bi], self.k_norm, self.rms_norm_eps), cos, sin))
+                qn, kn = torch.stack(qr).half(), torch.stack(kr).half()
             o = attn_dispatch(
-                q = torch.stack(qr).half(), k = torch.stack(kr).half(), v = v.half(),
+                q = qn, k = kn, v = v.half(),
                 cache = layer, block_table = block_table,
                 cache_seqlens = get_for_device(params, "cache_seqlens", self.device),
                 causal = True, sm_scale = hd ** -0.5,
@@ -1068,6 +1095,9 @@ class Qwen4QSA(Module):
             o = o.reshape(b, s, nq * hd).float() * torch.sigmoid(gate)
             return self.o_proj.forward(o.half(), params, out_dtype = out_dtype or self.out_dtype)
 
+        q = _rms_1p(q_raw, self.q_norm, self.rms_norm_eps)
+        k = _rms_1p(k_raw, self.k_norm, self.rms_norm_eps)
+        q_idx = _rms_1p(qk[..., :nI * dI].view(b, s, nI, dI), self.idx_q_norm, self.rms_norm_eps)
         outs, selections = [], []
         rep = nq // nkv
         for bi in range(b):

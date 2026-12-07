@@ -303,6 +303,11 @@ identity.
 
 ### Phase 4: decode step graph
 
+**Measured 2026-12-08** (docs/VALIDATION.md, Phase 4 step 1): after Phase 3 the eager step
+is no longer launch-bound. A captured step replays in 17.4 ms against 18.0 ms eager (~3%), and
+a dispatch costs 2-3 us on the GPU. The work below is kept for later; Phase 4 targets GPU
+time first (fused QSA norm + RoPE, narrow-shape EXL3 GEMVs for the HC projections).
+
 - Capture the full target step (Inkling2DecodeRunner precedent). The generic
   `graph_rdna` path is off on ROCm because of capture hangs on 7.2.x.
 - qwengine's hand-fused op list comes to about 715 launches per token; an

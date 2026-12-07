@@ -56,6 +56,8 @@ def main() -> int:
         gdn0 = next(m.attn for m in model.modules if isinstance(m, Qwen4Block) and m.attn.__class__.__name__ != "Qwen4QSA")
         report["gdn_native_norm"] = bool(gdn0.norm.native_gate)
         report["gdn_bc"] = getattr(gdn0, "bc", None) is not None
+        qsa0 = next((m.attn for m in model.modules if isinstance(m, Qwen4Block) and m.attn.__class__.__name__ == "Qwen4QSA"), None)
+        report["qsa_fused_rope_ready"] = qsa0 is not None and getattr(qsa0, "q_norm_raw", None) is not None
 
         events = []                                     # (category, start, end) of the current step
         timing = {"on": False}
