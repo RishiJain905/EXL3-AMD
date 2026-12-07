@@ -1,5 +1,21 @@
 # Release validation
 
+## Qwen4 Phase 3 step 8: reproducibility and the deterministic mode: 2026-12-08
+
+- **Single-token decode is reproducible.** Two separate processes decoding systems (134
+  tokens) and coding (166) token by token give bitwise-identical logits (max difference 0.0).
+- **Multi-row MoE is not.** One MoE layer of the 35B model, same input forwarded three times in
+  one process: identical at 1 row; differences of 3e-8 to 6e-8 at 2, 4, 8, 12, 13, 16, 32, 128
+  and 512 rows, with the grouped prefill kernel on and off. Every multi-row expert path
+  (routed decode at 2-12 rows, grouped prefill, fallback) accumulates with atomics. This is
+  the source of the prefill run-to-run variation recorded under Phase 2.
+- **`EXL3_QWEN4_DETERMINISTIC=1`** (Phase 3 item 7) runs Qwen4's multi-row MoE forwards one row
+  at a time through the reproducible single-row path; no shared kernel changes. Two separate
+  128-chunk prefill runs: systems, coding and long_code (3996 tokens) logits bitwise identical;
+  KLD against BF16 in range (assistant: systems 0.071, coding 0.027, long_code 0.099). Cost:
+  101.5 s against 73.2 s for the three prompts including a ~40 s load, so prefill about 1.8x
+  slower. Off by default; for validation and reproducible runs.
+
 ## Qwen4 Phase 3 decode, step 7: QSA past the index budget (pooled-key plane, gathered decode): 2026-12-08
 
 Past the 2048-token index budget, every QSA decode step re-pooled all N / 4 groups of raw
@@ -319,8 +335,9 @@ tests, 86 skipped.
 **Remaining limits.** One profile and one calibration set; the Phase 0 prompts are a small
 evaluation set (about 400 assistant tokens outside long_code), not enough to rank profiles.
 long_code (83-88% top-1) is the weakest result. About 2.4 GiB of VRAM is left for KV cache and
-activations at this size. Speed is not measured here (Phase 3-4). Greedy output of the quantized
-model is not reproducible run to run (see above).
+activations at this size. Speed is not measured here (Phase 3-4). Prefill of the quantized
+model is not reproducible run to run (see above); single-token decode is, and
+`EXL3_QWEN4_DETERMINISTIC=1` makes prefill reproducible too (Phase 3 step 8).
 
 ## Qwen4 Phase 1 PyTorch architecture: 2026-12-06
 

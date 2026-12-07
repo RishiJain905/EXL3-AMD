@@ -264,6 +264,12 @@ class Qwen4MoeModel(Model):
             # Fused routed decode with softmax top-k routing (EXL3_MOE_ROUTING_SOFTMAX=1 on binaries
             # exporting quantlab_exl3_moe_routing_softmax_abi; EXL3_QWEN4_MOE_ROUTED=0 opts out)
             mlp.softmax_routed_decode = os.environ.get("EXL3_QWEN4_MOE_ROUTED", "1") != "0"
+            # EXL3_QWEN4_DETERMINISTIC=1: multi-row MoE forwards run one row at a time. Every
+            # multi-row expert path accumulates with atomics and varies run to run (from 2 rows
+            # up); the single-row path is bitwise reproducible. Slower prefill: a validation and
+            # reproducibility mode (docs/QWEN4-PORT-SCOPE.md, Phase 3 item 7).
+            if os.environ.get("EXL3_QWEN4_DETERMINISTIC") == "1":
+                _rowwise_forward(mlp)
 
             self.modules += [
                 Qwen4Block(
@@ -316,6 +322,21 @@ class Qwen4MoeModel(Model):
         p += f"<|im_start|>user\n{prompt}<|im_end|>\n"
         p += "<|im_start|>assistant\n"
         return p
+
+
+def _rowwise_forward(module):
+    """Make `module.forward` process (b, s, D) inputs one row at a time (deterministic MoE)."""
+    inner = module.forward
+
+    def forward(x, params, *args, **kwargs):
+        rows = x.shape[0] * x.shape[1]
+        if rows <= 1:
+            return inner(x, params, *args, **kwargs)
+        flat = x.reshape(rows, 1, 1, x.shape[-1])
+        outs = [inner(flat[i], params, *args, **kwargs) for i in range(rows)]
+        return torch.cat(outs, dim = 1).view(*x.shape[:-1], -1)
+
+    module.forward = forward
 
 
 class Qwen4Block(TransformerBlock):

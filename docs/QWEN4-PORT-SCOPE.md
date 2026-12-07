@@ -288,6 +288,9 @@ validator against the CPU reference.
    grow that to assistant KLD 0.015-0.019 between runs (docs/VALIDATION.md,
    Phase 2). An opt-in ordered accumulation (Qwen4 only; Inkling2 keeps its path)
    would make runs reproducible and the validation numbers sharper.
+   Done 2026-12-08 as `EXL3_QWEN4_DETERMINISTIC=1`: multi-row MoE forwards run row by row
+   through the single-row path, which is bitwise reproducible (prefill ~1.8x slower).
+   Single-token decode is reproducible without it.
 
 Exit: every new validator passes; greedy output is token-identical to the
 Phase 1 torch path on the validation prompts. While MoE accumulation is
