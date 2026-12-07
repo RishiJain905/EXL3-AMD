@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # compat.install requires the BC attention graph off, set before exllamav3 is imported
 # (import this module before exllamav3)
 os.environ.setdefault("EXL3_BC_ATTN", "0")
-# Qwen4 default build: opt-v3 plus the shared-gate reduction fix (scripts/run_qwen4_exl3.sh)
-DEFAULT_EXT = ROOT / ".runtime/gpu-tuning/qwen4-sgfix-v1/lib/exllamav3_ext.cpython-312-x86_64-linux-gnu.so"
+# Qwen4 default build: opt-v3 plus the shared-gate fix, sigmoid gated norm, fused HC (scripts/run_qwen4_exl3.sh)
+DEFAULT_EXT = ROOT / ".runtime/gpu-tuning/qwen4-ops-v1/lib/exllamav3_ext.cpython-312-x86_64-linux-gnu.so"
 
 
 @contextmanager

@@ -243,9 +243,11 @@ validator against the CPU reference.
    - up + sigmoid + mean mix;
    - inject.
 
-   Later, fold the inject-scaled residual write into the out_proj / MoE
-   combine epilogues.
-3. **GDN:** a sigmoid output-gate variant of the gated-norm kernel.
+   Done 2026-12-07 as four kernels in `rocm/qwen4_ops.hip` (norm, silu, mix,
+   inject + residual write) around the three projections; the inject uses
+   the narrow dense GEMM at decode. Later, fold the inject-scaled residual
+   write into the out_proj / MoE combine epilogues.
+3. **GDN:** a sigmoid output-gate variant of the gated-norm kernel. Done 2026-12-07 (`gate_act`, build `qwen4-ops-v1`).
 4. **MoE:** add softmax-renormalised routing to the fused routed decode,
    which accepts only `dots` and `sqrtsp` today. Optional; the grouped path
    already works.

@@ -86,6 +86,9 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
     # add_sigmoid_gate_proj with the lane-0 block-reduction fix (older binaries give wrong
     # shared-expert gates on gfx1101); Qwen4 fuses its shared gate only on such a binary
     sigmoid_proj_reduce_abi = None
+    # Qwen4: sigmoid-gated RMSNorm in the native GDN paths, and the fused hyper-connection kernels
+    gated_norm_act_abi = None
+    qwen4_hc_abi = None
     if native_smallm:
         library = ctypes.CDLL(str(binary))
         try:
@@ -178,6 +181,20 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
             sigmoid_proj_reduce_abi = capability()
             if sigmoid_proj_reduce_abi != 1:
                 raise ValueError('Unsupported sigmoid_proj_reduce ABI')
+        for symbol in ('gated_norm_act_abi', 'qwen4_hc_abi'):
+            try:
+                capability = getattr(library, 'quantlab_exl3_' + symbol)
+            except AttributeError:
+                continue
+            capability.argtypes = []
+            capability.restype = ctypes.c_int
+            version = capability()
+            if version != 1:
+                raise ValueError('Unsupported ' + symbol.removesuffix('_abi') + ' ABI')
+            if symbol == 'gated_norm_act_abi':
+                gated_norm_act_abi = version
+            else:
+                qwen4_hc_abi = version
     if packed_mid is None:
         packed_mid = packed_mid_abi == 1
     for name, requested in additional.items():
@@ -191,6 +208,8 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
     os.environ['EXL3_PACKED_PREFILL'] = '1' if additional['packed_prefill'] else '0'
     os.environ['EXL3_NARROW_GEMM'] = '1' if narrow_gemm else '0'
     os.environ['EXL3_FUSED_SIGMOID_GATE'] = '1' if sigmoid_proj_reduce_abi == 1 else '0'
+    os.environ['EXL3_GATED_NORM_ACT'] = '1' if gated_norm_act_abi == 1 else '0'
+    os.environ['EXL3_QWEN4_HC_NATIVE'] = '1' if qwen4_hc_abi == 1 else '0'
     if mlp_warps is None:
         os.environ.pop('EXL3_SMALLM_MLP_WARPS', None)
     else:
@@ -208,6 +227,7 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
                 head_repacked_abi=head_repacked_abi,
                 narrow_gemm=narrow_gemm, narrow_gemm_abi=narrow_gemm_abi,
                 sigmoid_proj_reduce_abi=sigmoid_proj_reduce_abi,
+                gated_norm_act_abi=gated_norm_act_abi, qwen4_hc_abi=qwen4_hc_abi,
                 **additional, **additional_abis, **inkling2_abis)
 
 

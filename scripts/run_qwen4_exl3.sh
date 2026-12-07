@@ -6,10 +6,10 @@
 set -euo pipefail
 EXL3_REPO=/mnt/f/Personal/QuantResearch/EXL3-AMD
 RT=/home/ytrjx/.local/share/quantlab/runtimes/EXP-006-20260906T210743Z-agent-runtime-a11a0d8a
-# Qwen4 default: the opt-v3 build plus the shared-gate reduction fix (docs/VALIDATION.md,
-# qwen4-sgfix-v1); .runtime/installation.toml (other models) still names opt-v3.
+# Qwen4 default: opt-v3 plus the shared-gate fix, sigmoid gated norm and fused HC kernels (docs/VALIDATION.md,
+# qwen4-ops-v1); .runtime/installation.toml (other models) still names opt-v3.
 # EXL3_EXT_DIR selects another build.
-EXT_DIR="${EXL3_EXT_DIR:-$EXL3_REPO/.runtime/gpu-tuning/qwen4-sgfix-v1/lib}"
+EXT_DIR="${EXL3_EXT_DIR:-$EXL3_REPO/.runtime/gpu-tuning/qwen4-ops-v1/lib}"
 EXT_SO=("$EXT_DIR"/exllamav3_ext*.so)
 export EXL3_EXT_SO="${EXT_SO[0]}"  # scripts/qwen4_engine.py loads and probes this file
 

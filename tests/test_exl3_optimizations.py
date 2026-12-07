@@ -98,6 +98,22 @@ class NativeOptionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'sigmoid_proj_reduce ABI'):
                 configure_native('unknown.so', native_smallm=True)
 
+    def test_qwen4_native_capabilities_follow_the_binary(self):
+        import os
+        def version(): return 1
+        for symbol, env in (('gated_norm_act_abi', 'EXL3_GATED_NORM_ACT'), ('qwen4_hc_abi', 'EXL3_QWEN4_HC_NATIVE')):
+            library = SimpleNamespace(**{'quantlab_exl3_' + symbol: version})
+            with patch('ctypes.CDLL', return_value=library), patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(configure_native('new.so', native_smallm=True)[symbol], 1)
+                self.assertEqual(os.environ[env], '1')
+            with patch('ctypes.CDLL', return_value=object()), patch.dict(os.environ, {env: '1'}, clear=True):
+                self.assertIsNone(configure_native('legacy.so', native_smallm=True)[symbol])
+                self.assertEqual(os.environ[env], '0')
+            def bad(): return 3
+            with patch('ctypes.CDLL', return_value=SimpleNamespace(**{'quantlab_exl3_' + symbol: bad})):
+                with self.assertRaisesRegex(ValueError, 'Unsupported'):
+                    configure_native('unknown.so', native_smallm=True)
+
     def test_narrow_gemm_is_automatic_with_diagnostic_override(self):
         import os
         def version(): return 1

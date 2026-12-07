@@ -13,6 +13,7 @@
 #if defined(USE_ROCM) || defined(__HIP_PLATFORM_AMD__)
 #include "rocm/narrow_gemm.hip.h"
 #include "rocm/inkling2_ops.hip.h"
+#include "rocm/qwen4_ops.hip.h"
 #include "rocm/inkling2_dspark_ops.hip.h"
 #include "rocm/quant/exl3_moe_prefill_rdna.hip.h"
 #include "rocm/turbo4_kv_rdna.hip.h"
@@ -93,7 +94,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("rms_norm", &rms_norm, "rms_norm");
     m.def("rms_norm_res_in", &rms_norm_res_in, "rms_norm_res_in");
-    m.def("gated_rms_norm", &gated_rms_norm, "gated_rms_norm");
+    // 8-argument form kept for existing callers (silu gate); gated_rms_norm_act adds gate_act
+    m.def("gated_rms_norm", [](at::Tensor x, at::Tensor w, at::Tensor y, at::Tensor g, float eps,
+                               float constant_bias, int w_groups, bool gate_first)
+        { gated_rms_norm(x, w, y, g, eps, constant_bias, w_groups, gate_first, 0); }, "gated_rms_norm");
+    m.def("gated_rms_norm_act", &gated_rms_norm, "gated_rms_norm with gate_act (0 silu, 1 sigmoid)");
     m.def("softcap", &softcap, "softcap");
 
     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
@@ -150,6 +155,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("input_scratch"), py::arg("svh"), py::arg("output"),
         py::arg("bits"), py::arg("codebook"));
     m.def("narrow_gemm_bf16", &narrow_gemm_bf16, py::arg("a"), py::arg("b"), py::arg("c"));
+    m.def("qwen4_hc_norm", &qwen4_hc_norm, py::arg("x"), py::arg("w1p"), py::arg("xn"), py::arg("rs"), py::arg("eps"));
+    m.def("qwen4_hc_silu", &qwen4_hc_silu, py::arg("r"), py::arg("out"), py::arg("scale"));
+    m.def("qwen4_hc_mix", &qwen4_hc_mix, py::arg("u"), py::arg("x"), py::arg("rs"), py::arg("w1p"), py::arg("mixed"));
+    m.def("qwen4_hc_apply", &qwen4_hc_apply, py::arg("x"), py::arg("y"), py::arg("z"), py::arg("out"));
     m.def("inkling2_block_attn_res", &inkling2_block_attn_res,
         py::arg("blocks"), py::arg("partial"), py::arg("query"),
         py::arg("eps") = 1e-6f, py::arg("norm_w") = py::none());

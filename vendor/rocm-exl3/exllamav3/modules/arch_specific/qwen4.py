@@ -102,6 +102,7 @@ class Qwen4GatedResidual(Module):
             self.inject = None
         self.norm_w = None
         self.inject_w8 = None
+        self.native = False
 
     @override
     def optimizer_targets(self):
@@ -113,6 +114,11 @@ class Qwen4GatedResidual(Module):
         self.norm_w = _load_1p(self.config, f"{self.key}.hc_norm.weight", device) \
             .view(self.hc_count, self.hidden_size)
         self.inject_w8 = None                # built on first decode call (loads are deferred)
+        # Fused HC kernels (rocm/qwen4_ops.hip) when the verified binary has them: the capability
+        # probe sets EXL3_QWEN4_HC_NATIVE; EXL3_QWEN4_HC_FUSED=0 keeps the PyTorch path
+        self.native = (os.environ.get("EXL3_QWEN4_HC_NATIVE") == "1"
+                       and os.environ.get("EXL3_QWEN4_HC_FUSED", "1") != "0"
+                       and hasattr(ext, "qwen4_hc_norm"))
 
     def _inject_w8(self):
         """Runtime copy of the inject weight padded to 8 columns (64 KB per site; the stored
@@ -142,6 +148,18 @@ class Qwen4GatedResidual(Module):
 
     def _read(self, x: torch.Tensor, params: dict):
         H = self.hc_count
+        if self.native and x.dtype == torch.float and x.is_contiguous():
+            b, s = x.shape[0], x.shape[1]
+            xn_h = torch.empty((b, s, H * self.hidden_size), dtype = torch.half, device = x.device)
+            rs = torch.empty((b, s, H), dtype = torch.float, device = x.device)
+            ext.qwen4_hc_norm(x, self.norm_w, xn_h, rs, self.rms_norm_eps)
+            d = self.down.forward(xn_h, params).contiguous()
+            r = torch.empty(d.shape, dtype = torch.half, device = x.device)
+            ext.qwen4_hc_silu(d, r, 1.0 / H)
+            u = self.up.forward(r, params).contiguous()
+            mixed = torch.empty((b, s, self.hidden_size), dtype = torch.float, device = x.device)
+            ext.qwen4_hc_mix(u, x, rs, self.norm_w, mixed)
+            return xn_h, mixed
         xn = _rms_1p(x, self.norm_w, self.rms_norm_eps)                   # (b, s, H, D) fp32
         xn_h = xn.flatten(-2).half()
         r = F.silu(self.down.forward(xn_h, params) / H)
@@ -160,14 +178,23 @@ class Qwen4GatedResidual(Module):
         if w8 is not False:
             z8 = torch.empty((xf.shape[0], 8), dtype = torch.float, device = xf.device)
             ext.hgemm(xf, w8, z8)
-            z = z8[:, :H].view(*xn_h.shape[:-1], H)
+            z = z8[:, :H]                                                     # (M, H), row stride 8
         else:
-            z = self.inject.forward(xn_h, params)
-        inj = 2.0 * torch.sigmoid(z / H)
+            z = self.inject.forward(xn_h, params).view(-1, H)
+        if self.native:
+            # Raw inject logits; apply_ applies 2 * sigmoid(z / H) inside the fused residual write
+            return z, "raw", mixed
+        inj = 2.0 * torch.sigmoid(z.reshape(*xn_h.shape[:-1], H) / H)
         return inj, None, mixed
 
-    def apply_(self, x: torch.Tensor, y: torch.Tensor, inj: torch.Tensor, _unused, params: dict):
+    def apply_(self, x: torch.Tensor, y: torch.Tensor, inj: torch.Tensor, mode, params: dict):
         # Not in place: conversion forwards the same stored input states twice
+        if mode == "raw":
+            x = x if x.is_contiguous() else x.contiguous()
+            out = torch.empty_like(x)
+            y2 = y.reshape(-1, y.shape[-1])
+            ext.qwen4_hc_apply(x, y2 if y2.is_contiguous() else y2.contiguous(), inj, out)
+            return out
         return x + inj.unsqueeze(-1) * y.float().unsqueeze(-2)
 
     @override

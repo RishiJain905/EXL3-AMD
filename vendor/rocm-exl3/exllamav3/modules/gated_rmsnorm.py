@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -47,18 +48,35 @@ class GatedRMSNorm(Module):
 
     @property
     def native_gate(self) -> bool:
-        """True when the native kernel / BC wrapper implement this norm (silu gate)."""
-        return self.activation == "silu"
+        """True when the native kernel / BC wrapper implement this norm: always for the silu gate;
+        for the sigmoid gate when the verified binary exports quantlab_exl3_gated_norm_act_abi
+        (the capability probe sets EXL3_GATED_NORM_ACT=1). EXL3_GATED_NORM_SIGMOID_NATIVE=0 keeps
+        the sigmoid gate on the PyTorch path (diagnostic override)."""
+        if self.activation == "silu":
+            return True
+        return (self.activation == "sigmoid"
+                and os.environ.get("EXL3_GATED_NORM_ACT") == "1"
+                and os.environ.get("EXL3_GATED_NORM_SIGMOID_NATIVE", "1") != "0"
+                and hasattr(ext, "gated_rms_norm_act"))
 
     def _make_bc(self):
         if not self.native_gate:
             return None
+        if self.activation == "silu":
+            return ext.BC_GatedRMSNorm(
+                self.weight,
+                self.rms_norm_eps,
+                self.constant_bias,
+                self.groups,
+                self.gate_first,
+            )
         return ext.BC_GatedRMSNorm(
             self.weight,
             self.rms_norm_eps,
             self.constant_bias,
             self.groups,
             self.gate_first,
+            gate_act = 1,
         )
 
     @override
@@ -145,7 +163,11 @@ class GatedRMSNorm(Module):
         if not self.native_gate:
             return self.forward_torch(x, params, out_dtype, gate = gate)
         y = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-        ext.gated_rms_norm(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups, self.gate_first)
+        if self.activation == "silu":
+            ext.gated_rms_norm(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups, self.gate_first)
+        else:
+            ext.gated_rms_norm_act(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups,
+                                   self.gate_first, 1)
         return y
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:

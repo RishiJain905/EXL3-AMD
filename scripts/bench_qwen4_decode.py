@@ -51,6 +51,11 @@ def main() -> int:
         report = dict(model_dir = str(args.model_dir), prompt = args.prompt, prompt_tokens = T,
                       ext_so = sys.modules["exllamav3_ext"].__file__,
                       fused_shared_gate = mlp0.fused_shared_gate)
+        blk0 = model.modules[model.first_block_idx]
+        report["hc_native"] = bool(getattr(blk0.attn_hc, "native", False))
+        gdn0 = next(m.attn for m in model.modules if isinstance(m, Qwen4Block) and m.attn.__class__.__name__ != "Qwen4QSA")
+        report["gdn_native_norm"] = bool(gdn0.norm.native_gate)
+        report["gdn_bc"] = getattr(gdn0, "bc", None) is not None
 
         events = []                                     # (category, start, end) of the current step
         timing = {"on": False}

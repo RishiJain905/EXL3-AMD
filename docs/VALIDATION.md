@@ -1,5 +1,48 @@
 # Release validation
 
+## Qwen4 Phase 3 decode, step 4: native sigmoid gated norm and fused HC kernels (`qwen4-ops-v1`): 2026-12-07
+
+Build `.runtime/gpu-tuning/qwen4-ops-v1`, SHA-256
+`9b88b6dc376a5bddacc64058fdee1a10c317deb892acd35b11f450bb74b065c1`: `qwen4-sgfix-v1` plus
+8 recompiled translation units (111 objects reused).
+
+- **Gated RMSNorm gate activation (Phase 3 item 3).** `gated_rms_norm_kernel`, its launcher,
+  `BC_GatedRMSNorm` and a new `gated_rms_norm_act` binding take `gate_act` (0 silu, the
+  default and the old behaviour; 1 sigmoid). The 8-argument `gated_rms_norm` binding is kept
+  for existing callers. ABI `quantlab_exl3_gated_norm_act_abi`; `configure_native` sets
+  `EXL3_GATED_NORM_ACT`, and `GatedRMSNorm.native_gate` is then true for the sigmoid gate, which
+  puts Qwen4's GDN layers on the native norm and the split quantized GDN path (Qwen4 has split
+  projections, so no BC GDN object). `EXL3_GATED_NORM_SIGMOID_NATIVE=0` restores the PyTorch
+  norm. Validator `--checks gated-norm-act` (float64 reference; both gates, gate before and
+  after the norm, FP32/BF16 weights and gates, FP16/FP32 outputs, the 8-argument form equal to
+  gate_act 0, the BC wrapper equal to the function): 72 pass.
+- **Fused hyper-connection kernels (Phase 3 item 2).** `rocm/qwen4_ops.hip`: `qwen4_hc_norm`
+  (per-stream norm to FP16 plus the rsqrt scale), `qwen4_hc_silu`, `qwen4_hc_mix` (sigmoid gate,
+  mean over streams) and `qwen4_hc_apply` (2 sigmoid(z / H) inject and residual write,
+  out of place). About 16 PyTorch ops per site become 4 kernels plus the 3 projections. ABI
+  `quantlab_exl3_qwen4_hc_abi` -> `EXL3_QWEN4_HC_NATIVE`; `EXL3_QWEN4_HC_FUSED=0` restores the
+  PyTorch path. Validator `--checks qwen4-hc` (float64 reference, 1-33 rows, D 256 and 2048,
+  FP16/FP32 block outputs, strided inject logits, canaries): 15 pass.
+- Also on this build: sigmoid-gate 27, gdn-recurrent 75, gdn-conv 60, smallm 408, hgemm 56,
+  narrow-gemm 119 pass.
+- Qwen4: tiny replay with both native paths forced on passes (worst layer p95 1.48%, same
+  top-1 100%, controls detected); cache checks pass on the tiny checkpoint and its EXL3
+  conversion. 35B KLD against BF16, 128-token prefill: coding 0.028, math 0.007, systems 0.067,
+  tool_call 0.035, multilingual 0.083, long_code 0.089 / 0.088 / 0.122 over three runs (the
+  0.122 sample is above the earlier range; the other two and runs with either path switched
+  off, 0.092-0.103, are inside it). Single-token decode: systems 0.076, coding 0.025.
+- Decode at 166 tokens, interleaved (two rounds): both off 35.1 / 38.6, fused HC only
+  44.2 / 43.6, native norm only 38.0 / 38.4, both on 48.8 / 47.8 tok/s. long_code (4k) 35.9.
+
+- Existing models with the working tree, opt-v3 .so vs `qwen4-ops-v1`, old/new/old/new:
+  Qwenseek 27B (whose GDN layers use the silu gated norm changed here) is identical in all four
+  runs. Inkling-2-Mini (which does not use the gated norm) differs between every pair, the two
+  opt-v3 runs included; one candidate run took a near-tie token early ("wants" for "asks") and
+  stays coherent. No difference attributable to the build; Inkling2 keeps running on opt-v3.
+
+Qwen4's default library is now `qwen4-ops-v1` (`scripts/run_qwen4_exl3.sh`,
+`scripts/qwen4_engine.py`); `.runtime/installation.toml` still names opt-v3.
+
 ## Qwen4 Phase 3 decode, step 3: QSA host sync and dense native attention: 2026-12-07
 
 - **Host sync.** QSA read the sequence lengths with `.tolist()` on their device copy, a host
