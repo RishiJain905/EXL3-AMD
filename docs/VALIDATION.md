@@ -1,5 +1,34 @@
 # Release validation
 
+## Qwen4 Phase 3 decode, step 7: QSA past the index budget (pooled-key plane, gathered decode): 2026-12-08
+
+Past the 2048-token index budget, every QSA decode step re-pooled all N / 4 groups of raw
+indexer keys (gather, mean, norm, RoPE) and attended over all N tokens with a mask. Now:
+
+- **Pooled-key plane.** `Qwen4QSACacheLayer` holds a third fp32 plane, one pooled, normed,
+  RoPE'd indexer key per complete group, written by `Qwen4QSA._write_cache` when a group's
+  last token is written (native dense path and PyTorch path alike; copied with pages; a
+  rewritten group is re-pooled when its last token is rewritten). Groups never straddle pages
+  (asserted: PAGE_SIZE % compress_ratio == 0).
+- **Selection** (`_select_groups`) scores the query's indexer heads against the plane: same
+  candidate count (ceil(N / 4), unfinished group masked) and `torch.topk`, so ties break as
+  before.
+- **Gathered single-token decode.** Attention runs over the 512 selected groups' rows plus
+  the unfinished tail group (2052 gathered rows, rows past the query masked) instead of all N
+  rows; index built from `top_i`, no host sync. Multi-row chunks keep the mask path.
+  `EXL3_QWEN4_QSA_POOL=0` restores the mask path for decode (the plane is always maintained).
+
+Checks:
+- `scripts/check_qwen4_qsa_sparse.py`: long_code (3996 tokens) prefilled, 8 decode steps,
+  each of the 10 QSA layers run through both paths on the same input: selected token sets
+  identical in all 80 layer-steps, worst output difference 5.3e-4 (relative norm).
+- Tiny replay passes; cache checks pass on the tiny checkpoint and its EXL3 conversion (budget
+  16, so the token-by-token chunk runs the gathered path).
+- 35B long_code decoded token by token (chunk 1, so positions past 2048 use the gathered path):
+  assistant KLD 0.087 / top-1 87.0%; mask path 0.103 / 85.7%; both inside the earlier range.
+- long_code (4k) decode, interleaved off/on/off/on: 36.1, 41.6, 36.8, 41.7 tok/s; QSA 12.7 ->
+  9.5 ms per token. 166-token decode unchanged (48.7 tok/s).
+
 ## Qwen4 Phase 3 decode, step 6: softmax routing in the fused routed MoE decode (`qwen4-ops-v2`): 2026-12-07
 
 Build `.runtime/gpu-tuning/qwen4-ops-v2`, SHA-256

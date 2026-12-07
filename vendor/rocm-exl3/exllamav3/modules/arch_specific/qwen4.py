@@ -774,36 +774,50 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
 
 
 class Qwen4QSACacheLayer(CacheLayer_fp16):
-    """Paged fp16 K/V (as CacheLayer_fp16) plus a per-token plane of the raw (un-normed,
-    un-roped) indexer key in fp32, from which complete groups are pooled each forward."""
+    """Paged fp16 K/V (as CacheLayer_fp16) plus two fp32 planes: the raw (un-normed, un-roped)
+    indexer key per token, and the pooled indexer key per complete group of `compress_ratio`
+    tokens (mean of the group's raw keys, k_layernorm, RoPE at the group start), written when
+    the group's last token is written (Qwen4QSA._write_cache) so selection needs no re-pooling."""
 
     def __init__(self, config, attention, cache_id: int, max_num_tokens: int):
         super().__init__(config, attention, cache_id, max_num_tokens)
-        self.shape_i = (max_num_tokens // PAGE_SIZE, PAGE_SIZE, attention.index_head_dim) if attention else None
+        if attention:
+            g = attention.compress_ratio
+            assert PAGE_SIZE % g == 0, "QSA groups must not straddle cache pages"
+            self.shape_i = (max_num_tokens // PAGE_SIZE, PAGE_SIZE, attention.index_head_dim)
+            self.shape_p = (max_num_tokens // PAGE_SIZE, PAGE_SIZE // g, attention.index_head_dim)
+            self.group = g
+        else:
+            self.shape_i = self.shape_p = self.group = None
         self.k_idx = None
+        self.k_pool = None
 
     @override
     def alloc(self, device: torch.device):
         super().alloc(device)
         self.k_idx = torch.zeros(self.shape_i, dtype = torch.float, device = device) if self.shape_i else None
+        self.k_pool = torch.zeros(self.shape_p, dtype = torch.float, device = device) if self.shape_p else None
 
     @override
     def free(self):
         super().free()
         self.k_idx = None
+        self.k_pool = None
 
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
         super().copy_page(source, from_page, to_page, num_tokens)
         self.k_idx[to_page, :num_tokens].copy_(source.k_idx[from_page, :num_tokens], non_blocking = True)
+        ng = num_tokens // self.group
+        self.k_pool[to_page, :ng].copy_(source.k_pool[from_page, :ng], non_blocking = True)
 
     @override
     def get_tensors(self):
-        return [self.k, self.v, self.k_idx]
+        return [self.k, self.v, self.k_idx, self.k_pool]
 
     @override
     def storage_size(self):
-        return super().storage_size() + int(np.prod(self.shape_i)) * 4
+        return super().storage_size() + int(np.prod(self.shape_i)) * 4 + int(np.prod(self.shape_p)) * 4
 
     @override
     def tp_export(self, plan):
@@ -875,6 +889,7 @@ class Qwen4QSA(Module):
         self.q_norm = self.k_norm = self.idx_q_norm = self.idx_k_norm = None
         self.inv_freq = None
         self.last_selection = None  # per sequence (s, N) bool of the last forward, for parity checks
+        self.record_selection = False  # build last_selection on the gathered decode path too (checks)
         self.caps.update({"kv_cache": True})
         self.cache_layers = []
 
@@ -948,6 +963,51 @@ class Qwen4QSA(Module):
         tail = (kpos.view(1, -1) >= (complete * g).view(-1, 1)) & causal         # unfinished group
         return (sel & causal) | tail
 
+    def _pool(self, raw: torch.Tensor, group_starts: torch.Tensor) -> torch.Tensor:
+        """(G, g, dI) raw indexer keys of complete groups -> (G, dI) pooled, normed, roped keys:
+        the per-group arithmetic of selection()."""
+        pooled = _rms_1p(raw.float().mean(dim = 1), self.idx_k_norm, self.rms_norm_eps)
+        gc, gs = self._cos_sin(group_starts)
+        return _rope(pooled.unsqueeze(-2), gc, gs).squeeze(-2)
+
+    def _write_cache(self, layer, bt_row, p0: int, s: int, k_idx_b: torch.Tensor,
+                     kb: torch.Tensor | None = None, vb: torch.Tensor | None = None):
+        """Write tokens p0..p0+s-1 of one sequence: K/V (unless the attention kernel already did),
+        the raw indexer keys, and the pooled key of every group this write completes."""
+        dev = k_idx_b.device
+        tok = torch.arange(p0, p0 + s, device = dev)
+        pages = bt_row[tok // PAGE_SIZE].long()
+        offs = tok % PAGE_SIZE
+        if kb is not None:
+            layer.k[pages, offs] = kb
+            layer.v[pages, offs] = vb
+        layer.k_idx[pages, offs] = k_idx_b
+        g = self.compress_ratio
+        g0, g1 = p0 // g, (p0 + s) // g
+        if g1 > g0:
+            gi = torch.arange(g0, g1, device = dev)
+            gtok = gi.unsqueeze(1) * g + torch.arange(g, device = dev)            # (G, g)
+            raw = layer.k_idx[bt_row[gtok // PAGE_SIZE].long(), gtok % PAGE_SIZE]   # (G, g, dI)
+            gpos = gi * g
+            layer.k_pool[bt_row[gpos // PAGE_SIZE].long(), (gpos % PAGE_SIZE) // g] = self._pool(raw, gpos)
+
+    def _select_groups(self, layer, bt_row, q_idx_b: torch.Tensor, qpos: torch.Tensor, N: int):
+        """Top-k groups from the pooled-key plane (N > index budget): scores over the ceil(N / g)
+        candidates as selection(), the unfinished last group masked. Returns (top_s, top_i, complete)."""
+        g, dI = self.compress_ratio, self.index_head_dim
+        dev = q_idx_b.device
+        n_cand = (N + g - 1) // g
+        per_page = PAGE_SIZE // g
+        npages = (n_cand + per_page - 1) // per_page
+        pooled = layer.k_pool[bt_row[:npages].long()].flatten(0, 1)[:n_cand]       # (G, dI)
+        scores = torch.einsum("shd,gd->shg", q_idx_b.float(), pooled).relu().sum(dim = 1) / math.sqrt(dI)
+        complete = (qpos + 1) // g
+        gidx = torch.arange(n_cand, device = dev)
+        scores = scores.masked_fill(gidx.view(1, -1) >= complete.view(-1, 1), float("-inf"))
+        k_sel = min(self.index_budget // g, n_cand)
+        top_s, top_i = scores.topk(k_sel, dim = -1)
+        return top_s, top_i, complete
+
     # ---- cache
 
     def cache_layer_type(self, requested_type, requested_kwargs):
@@ -997,8 +1057,7 @@ class Qwen4QSA(Module):
                 cos, sin = self._cos_sin(tok)
                 qr.append(_rope(q[bi], cos, sin))
                 kr.append(_rope(k[bi], cos, sin))
-                pages = block_table[bi, tok // PAGE_SIZE].long()
-                layer.k_idx[pages, tok % PAGE_SIZE] = k_idx[bi]
+                self._write_cache(layer, block_table[bi], p0, s, k_idx[bi])
             o = attn_dispatch(
                 q = torch.stack(qr).half(), k = torch.stack(kr).half(), v = v.half(),
                 cache = layer, block_table = block_table,
@@ -1020,12 +1079,36 @@ class Qwen4QSA(Module):
             kb, vb = kb.half(), v[bi].half()
             qib = _rope(q_idx[bi], cos, sin)
             if layer is not None:
-                tok = torch.arange(p0, p0 + s, device = x.device)
-                pages = block_table[bi, tok // PAGE_SIZE].long()
-                offs = tok % PAGE_SIZE
-                layer.k[pages, offs] = kb
-                layer.v[pages, offs] = vb
-                layer.k_idx[pages, offs] = k_idx[bi]
+                self._write_cache(layer, block_table[bi], p0, s, k_idx[bi], kb, vb)
+                N = p0 + s
+                # Single-token decode past the budget: select from the pooled-key plane and
+                # attend over only the selected groups' rows plus the unfinished tail group
+                # (k_sel * g + g gathered rows, tail rows past the query masked). Same token set
+                # as the mask path. EXL3_QWEN4_QSA_POOL=0 keeps the mask path (override).
+                if (s == 1 and N > self.index_budget
+                        and os.environ.get("EXL3_QWEN4_QSA_POOL", "1") != "0"):
+                    top_s, top_i, complete = self._select_groups(layer, block_table[bi], qib, qpos, N)
+                    g = self.compress_ratio
+                    ar = torch.arange(g, device = x.device)
+                    tok_sel = (top_i[0].unsqueeze(1) * g + ar).flatten()
+                    ok_sel = (top_s[0] > float("-inf")).unsqueeze(1).expand(-1, g).flatten()
+                    tail = complete[0] * g + ar
+                    idx = torch.cat([tok_sel, tail.clamp(max = N - 1)])
+                    ok = torch.cat([ok_sel, tail <= qpos[0]])
+                    rows_p = block_table[bi, idx // PAGE_SIZE].long()
+                    rows_o = idx % PAGE_SIZE
+                    kh = layer.k[rows_p, rows_o].float().transpose(0, 1)          # (nkv, S, hd)
+                    vh = layer.v[rows_p, rows_o].float().transpose(0, 1)
+                    qh = qb.transpose(0, 1).reshape(nkv, rep, hd)
+                    scores = torch.matmul(qh, kh.transpose(-1, -2)) * hd ** -0.5  # (nkv, rep, S)
+                    scores = scores.masked_fill(~ok.view(1, 1, -1), float("-inf"))
+                    o = torch.matmul(torch.softmax(scores, dim = -1), vh)         # (nkv, rep, hd)
+                    outs.append(o.reshape(1, nq * hd))
+                    if self.record_selection:
+                        sel = torch.zeros((1, N), dtype = torch.bool, device = x.device)
+                        sel[0, idx[ok]] = True
+                        selections.append(sel)
+                    continue
                 allpos = torch.arange(p0 + s, device = x.device)
                 apages = block_table[bi, allpos // PAGE_SIZE].long()
                 aoffs = allpos % PAGE_SIZE

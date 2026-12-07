@@ -236,6 +236,9 @@ validator against the CPU reference.
    - a gathered-GQA sparse attention kernel (16Q/2KV × 256, up to 2051 keys, sigmoid output gate);
    - a page-major cache layer type with a `k_idx` plane.
 
+   Status 2026-12-08: pooled-key plane in the cache, selection from it, gathered
+   single-token decode past the budget, and the native paged kernels below the
+   budget (PyTorch ops; no new attention kernel yet). long_code decode 36 -> 42 tok/s.
    At ≤ 2051 tokens the existing dense attention path is exact. KV starts at
    FP16; quantized KV on this layer type is later work.
 2. **HC:**
