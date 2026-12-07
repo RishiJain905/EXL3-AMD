@@ -261,6 +261,9 @@ class Qwen4MoeModel(Model):
                     select_hq_bits = 2,
                 ),
             )
+            # Fused routed decode with softmax top-k routing (EXL3_MOE_ROUTING_SOFTMAX=1 on binaries
+            # exporting quantlab_exl3_moe_routing_softmax_abi; EXL3_QWEN4_MOE_ROUTED=0 opts out)
+            mlp.softmax_routed_decode = os.environ.get("EXL3_QWEN4_MOE_ROUTED", "1") != "0"
 
             self.modules += [
                 Qwen4Block(

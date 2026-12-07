@@ -553,14 +553,19 @@ void moe_topk_dedup_kernel(
                 if (best_key <= -0.9e30f) best_idx = -1;
                 if (lane == k)
                 {
-                    sh_payload[k] = e_score_bias ? best_payload : moe_routing_act(best_payload, routing_act);
+                    // SOFTMAX keeps the raw logit; k = 0 is the largest, used as the max below
+                    sh_payload[k] = (e_score_bias || routing_act == EXL3_MOE_ROUTING_ACT_SOFTMAX)
+                        ? best_payload : moe_routing_act(best_payload, routing_act);
                     sh_idx[k] = best_idx;
                 }
                 if (idx == best_idx) key = -1.0e30f;
             }
             __syncwarp();
 
-            const float o = (lane < top_k) ? sh_payload[lane] : 0.0f;
+            // SOFTMAX: exp(l - l_max) over the top-k, normalised below = routing_std_topk_kernel
+            const float o = (lane < top_k)
+                ? (routing_act == EXL3_MOE_ROUTING_ACT_SOFTMAX ? expf(sh_payload[lane] - sh_payload[0]) : sh_payload[lane])
+                : 0.0f;
             float sum = o;
             #pragma unroll
             for (int off = 1; off < 16; off <<= 1)
@@ -1927,7 +1932,10 @@ void exl3_moe_decode_routed_raw(
     TORCH_CHECK(desc.top_k >= 1 && desc.top_k <= kMaxRouterTopK && desc.top_k <= desc.num_experts,
                 "exl3_moe_decode_routed_raw requires 1 <= top_k <= min(16, num_experts), got ", desc.top_k);
     TORCH_CHECK(desc.router_gate_t != nullptr, "router_gate_t must be non-null");
-    TORCH_CHECK(desc.routing_act == EXL3_MOE_ROUTING_ACT_SIGMOID || desc.routing_act == EXL3_MOE_ROUTING_ACT_SQRTSP,
+    TORCH_CHECK(desc.routing_act != EXL3_MOE_ROUTING_ACT_SOFTMAX || desc.router_e_score_bias == nullptr,
+                "softmax routing takes no score bias");
+    TORCH_CHECK(desc.routing_act == EXL3_MOE_ROUTING_ACT_SIGMOID || desc.routing_act == EXL3_MOE_ROUTING_ACT_SQRTSP ||
+                desc.routing_act == EXL3_MOE_ROUTING_ACT_SOFTMAX,
                 "Unsupported routing_act: ", desc.routing_act);
 
     const size_t req = compute_workspace_bytes(bsz, desc.top_k, desc.num_experts, desc.hidden_dim, desc.intermediate_dim);
@@ -2313,3 +2321,6 @@ void exl3_moe_grouped_decode_routed
         out_w_ptr
     );
 }
+
+// Routed decode accepts EXL3_MOE_ROUTING_ACT_SOFTMAX (Qwen4)
+extern "C" int quantlab_exl3_moe_routing_softmax_abi() { return 1; }

@@ -1,5 +1,28 @@
 # Release validation
 
+## Qwen4 Phase 3 decode, step 6: softmax routing in the fused routed MoE decode (`qwen4-ops-v2`): 2026-12-07
+
+Build `.runtime/gpu-tuning/qwen4-ops-v2`, SHA-256
+`699f5a3d54aabc7793607047ce403a987565dc5dab8584577ce80d2ae096cdae` (`qwen4-ops-v1` plus 4
+recompiled units; `inkling2_decode_runner.hip` recompiles only because it includes the MoE
+header that gained a constant).
+
+The fused routed decode (`exl3_moe_grouped_decode_routed`: router GEMV, top-k, deduplicated
+experts in one call) accepted sigmoid and SqrtSP routing only. It now also takes
+`EXL3_MOE_ROUTING_ACT_SOFTMAX` (2): top-k on the raw logits, weights exp(l - l_max)
+normalised over the top-k, the arithmetic of `routing_std_topk_kernel`; no score bias. ABI
+`quantlab_exl3_moe_routing_softmax_abi` -> `EXL3_MOE_ROUTING_SOFTMAX`. `BlockSparseMLP` uses it
+for a std router only when the module opts in (`softmax_routed_decode`, set by Qwen4;
+`EXL3_QWEN4_MOE_ROUTED=0` opts out), so other std-router models keep their path on any build.
+
+- `scripts/check_qwen4_moe_routed.py`: all 40 MoE layers of the 35B model, 16 single-token
+  inputs each, fused routed path against the existing one: median relative difference 0.0 in
+  every layer, max 1.3e-4.
+- Quantized tiny cache check passes. 35B single-token decode KLD: systems 0.075, coding 0.025.
+- Decode at 166 tokens, interleaved off/on/off/on: 51.0, 51.6, 51.0, 51.6 tok/s.
+
+Qwen4's default library is now `qwen4-ops-v2`; `.runtime/installation.toml` unchanged.
+
 ## Qwen4 Phase 3 decode, step 5: PLE host path: 2026-12-07
 
 The PLE spent 3.5 of its 4.3 ms per decode token on the host. Measured per step

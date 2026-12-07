@@ -85,6 +85,10 @@ def main() -> int:
                         for lin in ("q_proj", "k_proj", "v_proj", "index_qk_proj", "o_proj"):
                             wrap(getattr(m.attn, lin), "QSA: projections")
                     wrap(m.mlp, "MoE")
+                    if getattr(m.mlp, "shared_experts", None) is not None:
+                        wrap(m.mlp.shared_experts, "MoE: shared expert")
+                    if getattr(m.mlp, "shared_gate", None) is not None:
+                        wrap(m.mlp.shared_gate, "MoE: shared gate projection")
                     for hc in (m.attn_hc, m.mlp_hc):
                         wrap(hc, "HC mix (all)", "mix")
                         wrap(hc, "HC residual write", "apply_")
@@ -150,7 +154,7 @@ def main() -> int:
                     "QSA: selection (indexer)", 0.0) - per_tok.get("QSA: projections", 0.0)
             inner = sum(per_tok.get(k, 0.0) for k in ("GDN", "QSA", "MoE", "HC residual write")) + mix
             per_tok["block other"] = block - inner
-            in_block = ("GDN", "QSA", "MoE", "QSA: selection (indexer)", "PLE: n-gram rows (host hash, gather, upload)", "QSA: projections",
+            in_block = ("GDN", "QSA", "MoE", "MoE: shared expert", "MoE: shared gate projection", "QSA: selection (indexer)", "PLE: n-gram rows (host hash, gather, upload)", "QSA: projections",
                         "QSA: rest (rope, cache I/O, attention)", "HC residual write", "HC down linear", "HC up linear",
                         "HC inject linear", "HC mix glue (norm, casts, silu, sigmoid, mean)", "block other")
             gpu = block + sum(v for k, v in per_tok.items() if k not in in_block)

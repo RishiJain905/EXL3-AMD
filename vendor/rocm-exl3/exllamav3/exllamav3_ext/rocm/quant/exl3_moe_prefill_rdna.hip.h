@@ -36,6 +36,7 @@ int quantlab_exl3_grouped_moe_decode_v4_abi();
 // Routing activation types (matching routing.cu)
 constexpr int EXL3_MOE_ROUTING_ACT_SIGMOID = 0;  // Inkling-2-Mini / DS3 / dots
 constexpr int EXL3_MOE_ROUTING_ACT_SQRTSP  = 1;  // DeepSeek-V4
+constexpr int EXL3_MOE_ROUTING_ACT_SOFTMAX = 2;  // Qwen4: softmax over the top-k logits (renormalised)
 
 // Per-layer static device descriptor for zero-allocation / HIP-graph-capturable decode MoE.
 struct Exl3MoeLayerDesc

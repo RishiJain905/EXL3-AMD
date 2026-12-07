@@ -251,6 +251,7 @@ validator against the CPU reference.
 4. **MoE:** add softmax-renormalised routing to the fused routed decode,
    which accepts only `dots` and `sqrtsp` today. Optional; the grouped path
    already works.
+   Done 2026-12-07 (`EXL3_MOE_ROUTING_ACT_SOFTMAX`, build `qwen4-ops-v2`; +1% decode).
 5. **Shared-expert gate fix (found 2026-12-06):** `add_sigmoid_proj_kernel_f`
    (`exllamav3_ext/activation_kernels.cuh`) is wrong on gfx1101: 2% relative
    error at width 128 and 40–60% at width 1024 and above (`scripts/check_sigmoid_gate_proj.py`).

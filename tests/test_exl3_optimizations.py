@@ -101,7 +101,8 @@ class NativeOptionsTests(unittest.TestCase):
     def test_qwen4_native_capabilities_follow_the_binary(self):
         import os
         def version(): return 1
-        for symbol, env in (('gated_norm_act_abi', 'EXL3_GATED_NORM_ACT'), ('qwen4_hc_abi', 'EXL3_QWEN4_HC_NATIVE')):
+        for symbol, env in (('gated_norm_act_abi', 'EXL3_GATED_NORM_ACT'), ('qwen4_hc_abi', 'EXL3_QWEN4_HC_NATIVE'),
+                            ('moe_routing_softmax_abi', 'EXL3_MOE_ROUTING_SOFTMAX')):
             library = SimpleNamespace(**{'quantlab_exl3_' + symbol: version})
             with patch('ctypes.CDLL', return_value=library), patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(configure_native('new.so', native_smallm=True)[symbol], 1)

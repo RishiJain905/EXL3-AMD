@@ -24,6 +24,7 @@ MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
 # Score activations for the nogroup routing kernels (must match routing.cu)
 ROUTING_ACT_SIGMOID = 0
 ROUTING_ACT_SQRTSP = 1
+ROUTING_ACT_SOFTMAX = 2
 
 def _esb_h(cfg):
     """fp16 selection-bias copy for the CUDA top-k kernels, built lazily (load may be
@@ -382,6 +383,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # block reduction is wrong in builds without the lane-0 fix (docs/QWEN4-PORT-SCOPE.md);
         # Qwen4 opts in only when the native probe finds a fixed build.
         self.fused_shared_gate = fused_shared_gate
+        # Opt-in: let the fused routed decode handle a std (softmax top-k) router; set by Qwen4
+        self.softmax_routed_decode = False
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div
         self.router_type = router_type
@@ -1112,7 +1115,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             and self.cpu_split_first is None
             and not self.cpu_offload
             and not params.get("activate_all_experts")
-            and self.router_type in ("dots", "sqrtsp")
+            and (
+                self.router_type in ("dots", "sqrtsp")
+                # std (softmax over the top-k) only for modules that opt in (Qwen4) and binaries
+                # with the softmax routing ABI (the capability probe sets EXL3_MOE_ROUTING_SOFTMAX)
+                or (self.router_type == "std" and self.softmax_routed_decode
+                    and os.environ.get("EXL3_MOE_ROUTING_SOFTMAX") == "1")
+            )
             and self.routing_cfg.gate_tensor.dtype == torch.half
             and self.routing_cfg.router_bias is None
             and self.routing_cfg.per_expert_scale is None
@@ -1123,7 +1132,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             y_in = y if y.is_contiguous() else y.contiguous()
             final_hidden_states = torch.empty_like(y_in, dtype = torch.float)
             multi_gate = self.multi_gate if self.gated else self.multi_up
-            routing_act = ROUTING_ACT_SQRTSP if self.router_type == "sqrtsp" else ROUTING_ACT_SIGMOID
+            routing_act = (ROUTING_ACT_SQRTSP if self.router_type == "sqrtsp" else
+                           ROUTING_ACT_SOFTMAX if self.router_type == "std" else ROUTING_ACT_SIGMOID)
             ext.exl3_moe_grouped_decode_routed(
                 y_in,
                 final_hidden_states,
