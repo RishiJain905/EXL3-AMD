@@ -6,8 +6,9 @@ Stdlib client only; no model loading or process management. Checks:
   3. the same question with reasoning_effort "low": reasoning_content split out, same answer;
   4. an effort the Qwen4 template rejects ("medium") returns 400;
   5. a sampled streaming request (temperature 0.7, top-k 20, top-p 0.95) completes;
-  6. prefix reuse: two requests sharing a long system prompt; the second reports cached
-     prefill tokens (needs --prefix-cache on).
+  6. prefix reuse: two requests sharing a ~3k-token system prompt (past QSA's 2,048-token index
+     budget, so the restored pooled-key plane is used); the second reports cached prefill
+     tokens past the budget (needs --prefix-cache on).
 Writes the responses and usage (timings, MTP draft counts) to --output.
 """
 import argparse
@@ -110,7 +111,7 @@ def main():
           text = text, finish = finish, usage = usage, events = events)
 
     system = ("You are a careful assistant for a hardware store. " +
-              "Store policy: answer briefly, cite the aisle number, and never invent prices. " * 40)
+              "Store policy: answer briefly, cite the aisle number, and never invent prices. " * 180)
     usages = []
     for question in ("Where are the hammers?", "Where are the light bulbs?"):
         st, r = request(args.port, "POST", "/v1/chat/completions", {
@@ -124,7 +125,7 @@ def main():
               or (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     answers = results.pop("prefix_answers")
     if args.expect_prefix_cache:
-        check("prefix_reuse", isinstance(cached, int) and cached > 0, cached_tokens = cached, usages = usages,
+        check("prefix_reuse", isinstance(cached, int) and cached > 2048, cached_tokens = cached, usages = usages,
               answers = answers)
     else:
         results["prefix_no_cache"] = dict(cached_tokens = cached, usages = usages, answers = answers)

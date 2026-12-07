@@ -376,7 +376,7 @@ comes after decode.
 - `reasoning_effort` is supported.
 - The prefix cache covers PLE/GDN state.
 - Per-expert CPU offload with dynamic hot/cold placement works for Qwen4 (after a worker import fix), but costs 45-55% decode speed.
-- Capacity at the default memory fractions is about 16k tokens with MTP and 40k without.
+- Usable context at the default memory fractions is under 16k tokens with MTP and under 37k without; prefill working memory, not the cache, is the limit at those sizes.
 
 Open: quantized or narrower QSA cache planes for long context, and the per-layer overhead of the CPU split.
 

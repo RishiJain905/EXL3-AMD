@@ -41,10 +41,12 @@ generate --mtp 2`: 74.9 tok/s (55.8 without MTP).
 - The MTP layer adds about 0.7 GB.
 - The binding limit is the whole adapter, not PyTorch's cap. Of 16.96 GB dedicated, the desktop used 0.42 GB and the HIP runtime about 0.6 GB on top of PyTorch's reserve.
 - A 30,731-token prompt at `-c 32768 --mtp 2` was stopped by the adapter guard during prefill (16.74 GB in use).
-- At the defaults (0.90 / 0.95), plan on roughly 16k tokens with MTP and about 40k without it.
+- Near-full prompts at the defaults (0.90 / 0.95) fail too. A 15,104-token prompt at `-c 16384 --mtp 2` runs out of memory at PyTorch's 14.22 GiB cap during prefill. A 37,114-token prompt at `-c 40960 --mtp 0` is stopped by the adapter guard.
+- The load-time numbers above leave out prefill working memory. The torch QSA prefill builds `(heads, chunk, context)` score and mask tensors, so it grows with context.
+- Usable context at the defaults is therefore well under 16k with MTP and under 37k without it. The exact ceiling was not bisected.
 - Quantized KV is not implemented for the QSA layers. `--cache-type q8` and similar are now refused with a clear error instead of silently storing FP16.
 
-**CPU expert offload.** `--moe-cpu-split K` (tail K experts per layer on the CPU worker, with dynamic hot/cold placement) failed for every model launched through `run.py`. The spawned worker takes the parent's `sys.path`, which lacked the build directory, so it tried a JIT build. The backend scripts now put the extension directory on `sys.path`. Qwen4 output stays coherent.
+**CPU expert offload.** `--moe-cpu-split K` (tail K experts per layer on the CPU worker, with dynamic hot/cold placement) failed through `run.py` (observed on Qwen4; Inkling2 loads with it after the fix). The spawned worker takes the parent's `sys.path`, which lacked the build directory, so it tried a JIT build. The backend scripts now put the extension directory on `sys.path`. Qwen4 output stays coherent.
 
 | `--moe-cpu-split` | MTP | Allocated (4k ctx) | Decode (400 tokens) |
 | --- | --- | --- | --- |
@@ -54,12 +56,15 @@ generate --mtp 2`: 74.9 tok/s (55.8 without MTP).
 | 64 | 0 | 11.06 GB | 26.4 tok/s |
 | 32 | 2 | 13.12 GB | 21.9 tok/s |
 
-The cost is mostly fixed per layer, not per offloaded expert: even 16 experts costs about 45%. Offload is a memory fallback for longer contexts or smaller cards, not a speedup. MTP does not help on top of it.
+The cost is mostly fixed, not per offloaded expert: even 16 experts costs about 45%. A split layer leaves the fused routed-MoE decode path (`BlockSparseMLP` requires `cpu_split_first is None` for it) and waits on the CPU worker every layer. The scope expected a VRAM hot set to recover most of the offload cost, and this does not meet that. Offload is a memory fallback for longer contexts or smaller cards, not a speedup. MTP does not help on top of it. Recovering the cost needs the fused kernel to skip CPU-resident experts.
 
 **Tests.** Host unit suite: 934 tests OK (89 skipped). Qwen4 unit tests in WSL: 20 OK.
 
 **Limits.**
 - Context limits are environment-dependent: other GPU users on the Windows desktop lower them.
+- Offload at long context: a 30,731-token prompt at `-c 32768 --mtp 0 --moe-cpu-split 64` used 12.4 GB of VRAM, but the host-memory guard stopped it during prefill (12.6 GB process-group RSS). The CPU expert worker's RAM comes on top of the memory-mapped engram.
+- Inkling2 (`Inkling-2-Mini-EXL3-A-Balanced`) through `run.py generate` fails its warmup logits-shape check, with or without `--moe-cpu-split`. It fails identically on `dev-latest` (fe2e29f), so it predates the Qwen4 branch. It is not diagnosed here.
+- The serving check was extended to a ~3k-token shared prefix (past the index budget). It is not yet re-run: the GPU is busy with a conversion.
 - The prefix-cache comparison is a single prompt pair.
 - Offload speed was measured at 4k context on one prompt.
 
