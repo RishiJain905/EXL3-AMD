@@ -225,6 +225,10 @@ UD-Q4_K_XL 0.0375 / 93.2%.
 
 ### Phase 3: native decode kernels (gfx1101)
 
+**Status: done 2026-12-08** (docs/VALIDATION.md, Phase 3 steps 1-8 and exit). Decode 23-25 ->
+~50 tok/s at 166 tokens, ~16.5 -> ~41 tok/s at 4k, KLD within the Phase 2 ranges. Left for
+later: a native QSA sparse attention kernel and folding the HC inject into epilogues.
+
 Each kernel follows the repo pattern: an ABI symbol, a capability probe with
 fallback, a `--no-<feature>` override, and a `kernels/exl3/check_*.py`
 validator against the CPU reference.

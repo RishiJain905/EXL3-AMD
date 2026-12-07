@@ -1,5 +1,58 @@
 # Release validation
 
+## Qwen4 Phase 3 exit: 2026-12-08
+
+Sweep on Qwen4's default library `qwen4-ops-v2` (SHA-256 `699f5a3d...cdae`), converted profile-1
+model, RX 7800 XT / gfx1101, WSL.
+
+- **Kernel validators** (`scripts/check_exl3_kernels.py`): gated-norm-act 72, qwen4-hc 15,
+  sigmoid-gate 27, gdn-recurrent 75, gdn-conv 60, smallm 408, hgemm 56, narrow-gemm 119: all
+  pass. (packed-prefill, mlp-pair, head-tiled, attention-schedule and kv-cache cannot run in
+  this environment on any build; see the shared-gate fix section.)
+- **Real-weight module checks:** `check_qwen4_moe_routed.py` (40 layers, median relative
+  difference 0.0, max 1.3e-4) and `check_qwen4_qsa_sparse.py` (identical selections in 10
+  layers x 8 steps, worst 3.2e-4): pass.
+- **Tiny replay** (worst layer p95 1.17%, same top-1 100%, n-gram rows exact, controls
+  detected) and **cache checks** on the tiny checkpoint and its EXL3 conversion: pass.
+- **KLD against BF16**, assistant positions, prefill in 128-token chunks / token by token:
+
+| Prompt | Prefill KLD | Prefill top-1 | Decode KLD | Decode top-1 | Phase 2 range (KLD) |
+|---|---:|---:|---:|---:|---|
+| coding | 0.026 | 95.0% | 0.025 | 94.1% | 0.027-0.029 |
+| math | 0.011 | 100% | 0.007 | 100% | 0.011-0.012 |
+| systems | 0.068 | 91.4% | 0.075 | 92.6% | 0.069-0.088 |
+| tool_call | 0.031 | 96.8% | 0.034 | 96.8% | 0.033-0.040 |
+| multilingual | 0.082 | 93.8% | 0.083 | 92.6% | 0.070-0.079 |
+| long_code | 0.090 | 85.7% | 0.087 | 87.0% | 0.074-0.106 |
+
+  Multilingual sits 0.003 above its Phase 2 range, inside the 0.015-0.019 floor between two
+  identical prefill runs; the decode figures are exact (decode is reproducible).
+- **Decode speed** (greedy, one token per forward, host sync per token):
+
+| Context | Start of Phase 3 | Phase 3 exit |
+|---|---:|---:|
+| 166 tokens (coding) | 23-25 tok/s | 49.6-49.8 tok/s |
+| 3996 tokens (long_code) | 16.5 tok/s (profiled) | 40.9-42.1 tok/s |
+
+  By step: HC inject narrow GEMM (+40%), QSA without K/V copies, QSA host sync, dense native
+  QSA, native sigmoid gated norm + fused HC kernels (+25-35%), PLE host path and engram
+  prewarm, softmax routed MoE decode (+1%), QSA pooled-key plane and gathered decode (+14% at
+  4k).
+
+**Other models.** `.runtime/installation.toml` (Inkling2 and every non-Qwen4 model) still names
+opt-v3; the Qwen4 builds are selected only by the Qwen4 scripts. Shared source changes are
+opt-in or behaviour-preserving: the gated-norm silu path is unchanged (Qwenseek greedy output
+identical on both libraries), `fused_shared_gate` and `softmax_routed_decode` default to the
+old behaviour, and the new `configure_native` environment variables are read only by Qwen4
+code. The lane-0 reduction fix changes `add_sigmoid_gate_proj` output for Qwen3.5-MoE /
+Qwen3-Next only on a build that has it (a correctness fix; not registered).
+
+**Limits.** QSA past the budget uses PyTorch gathers and matmuls, not a native sparse attention
+kernel; QSA still costs 9.5 ms per token at 4k. The HC inject is not folded into the out_proj /
+MoE epilogues. Decode is still launch-bound eager PyTorch (Phase 4 captures the step). Speeds
+beyond 4k context are not measured. The engram prewarm holds about 12 GB of WSL page cache
+(reclaimable inside WSL; Windows sees the VM holding it).
+
 ## Qwen4 Phase 3 step 8: reproducibility and the deterministic mode: 2026-12-08
 
 - **Single-token decode is reproducible.** Two separate processes decoding systems (134
