@@ -379,7 +379,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # fused_shared_gate=False keeps the sigmoid shared-expert gate out of the fused
         # add_sigmoid_gate_proj kernel (and so out of the BC graphs that call it), using the
         # separate gate projection + add_sigmoid_gate instead. On gfx1101 the fused kernel's
-        # block reduction is wrong (docs/QWEN4-PORT-SCOPE.md); Qwen4 opts out until it is fixed.
+        # block reduction is wrong in builds without the lane-0 fix (docs/QWEN4-PORT-SCOPE.md);
+        # Qwen4 opts in only when the native probe finds a fixed build.
         self.fused_shared_gate = fused_shared_gate
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div

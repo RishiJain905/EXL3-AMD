@@ -177,6 +177,8 @@ void silu_oai_mul
 }
 
 extern "C" int quantlab_exl3_softcap_swiglu_abi() { return 1; }
+// add_sigmoid_gate_proj with the lane-0 block_reduce_sum_broadcast_f fix (reduction.cuh)
+extern "C" int quantlab_exl3_sigmoid_proj_reduce_abi() { return 1; }
 
 void silu_softcap_mul_gr
 (

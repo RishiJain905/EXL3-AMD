@@ -260,7 +260,12 @@ validator against the CPU reference.
    non-BC path at 32 tokens or fewer. Inkling2, Qwenseek 27B and MiMo do not
    reach it. Fix: write `shared[0]` from lane 0 only, add a
    `kernels/exl3/check_*` validator, rebuild and register the extension.
-   Until then Qwen4 passes `fused_shared_gate = False` to `BlockSparseMLP`
+   Status: the source fix is in `reduction.cuh`, builds with it export
+   `quantlab_exl3_sigmoid_proj_reduce_abi`, and `kernels/exl3/check_sigmoid_gate_proj.py`
+   (`scripts/check_exl3_kernels.py --checks sigmoid-gate`) checks it against a float64
+   reference. Built as `qwen4-sgfix-v1` and validated on gfx1101 on 2026-12-06
+   (docs/VALIDATION.md). `configure_native` probes the ABI and sets
+   `EXL3_FUSED_SIGMOID_GATE`; Qwen4 fuses its shared gate only when it is 1. On older builds Qwen4 passes `fused_shared_gate = False` to `BlockSparseMLP`
    (opt-in; other models keep the fused path), which uses the separate gate
    projection and the exact `add_sigmoid_gate` kernel.
 6. **PLE:**
@@ -268,8 +273,18 @@ validator against the CPU reference.
    - row gather into pinned staging;
    - small GPU kernels for key/value/gate and the dilation-3 conv.
 
+7. **Deterministic MoE accumulation (found 2026-12-06):** the routed-expert
+   part of the MoE block is not deterministic (the grouped prefill kernel uses
+   FP32 `atomicAdd`, and its fallback also varies), so two identical runs differ
+   at about 1e-8 after layer 0; Qwen4's routing near-ties
+   grow that to assistant KLD 0.015-0.019 between runs (docs/VALIDATION.md,
+   Phase 2). An opt-in ordered accumulation (Qwen4 only; Inkling2 keeps its path)
+   would make runs reproducible and the validation numbers sharper.
+
 Exit: every new validator passes; greedy output is token-identical to the
-Phase 1 torch path on the validation prompts.
+Phase 1 torch path on the validation prompts. While MoE accumulation is
+atomic (item 7), compare by layer replay and KLD floors instead of token
+identity.
 
 ### Phase 4: decode step graph
 

@@ -60,6 +60,8 @@ def main() -> int:
     p.add_argument("--ref", type = Path, default = ROOT / ".runtime/qwen4-ref")
     p.add_argument("--output-json", type = Path, default = ROOT / ".runtime/qwen4-ref/phase1_real_parity.json")
     p.add_argument("--skip-long", action = "store_true", help = "leave the 3,996-token prompt out of the end-to-end run")
+    p.add_argument("--save-logits", type = Path, default = None,
+                   help = "directory for the engine's end-to-end logits (fp16 .pt per prompt), as a baseline for quantized runs")
     p.add_argument("--lease", type = Path, default = ROOT / "artifacts/locks/local-gpu.lock")
     args = p.parse_args()
 
@@ -161,13 +163,19 @@ def main() -> int:
             T = ids.shape[1]
             mixed = mixer.forward(state[n].to(device), prm)
             kld, agree = torch.empty(T), torch.empty(T, dtype = torch.bool)
+            saved = [] if args.save_logits else None
             for s in range(0, T, 256):
                 e = min(T, s + 256)
                 lg = head.forward(mixed[:, s:e], prm)[0].float()[:, : ref_logits.shape[-1]]
+                if saved is not None:
+                    saved.append(lg.half().cpu())
                 rl = ref_logits[s:e].float().to(device)
                 lp_r, lp_e = F.log_softmax(rl, -1), F.log_softmax(lg, -1)
                 kld[s:e] = (lp_r.exp() * (lp_r - lp_e)).sum(-1).cpu()
                 agree[s:e] = (lg.argmax(-1) == rl.argmax(-1)).cpu()
+            if saved is not None:
+                args.save_logits.mkdir(parents = True, exist_ok = True)
+                torch.save(torch.cat(saved), args.save_logits / f"logits_{n}.pt")
             # prediction at position t scores token t+1
             tm = torch.cat([trained[n][1:], torch.tensor([False])])
             report["end_to_end"][n] = dict(
@@ -183,6 +191,7 @@ def main() -> int:
         head.unload()
 
     report["elapsed_s"] = round(time.time() - t0, 1)
+    report["ngram_source"] = cfg.engram_path or "bf16-shards"
     args.output_json.write_text(json.dumps(report, indent = 2), encoding = "utf-8")
     worst = max(report["layers"], key = lambda r: r["p95"])
     print(json.dumps(dict(worst_layer = worst, ngram_rows = report["ngram_rows"], end_to_end = report["end_to_end"]), indent = 1))

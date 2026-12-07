@@ -21,7 +21,8 @@ CHECKERS = {"smallm": "check_smallm", "hgemm": "check_hgemm",
             "gdn-recurrent": "check_gdn_recurrent",
             "gdn-conv": "check_gdn_conv",
             "kv-cache": "check_kv_cache", "asterkv": "check_asterkv",
-            "narrow-gemm": "check_narrow_gemm"}
+            "narrow-gemm": "check_narrow_gemm",
+            "sigmoid-gate": "check_sigmoid_gate_proj"}
 
 
 def verified_file(binary, expected):

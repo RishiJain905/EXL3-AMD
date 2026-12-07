@@ -8,8 +8,10 @@ untied lm_head (no final RMSNorm). Uncached and cached (paged KV + recurrent sta
 are supported; speculative-decoding rollback, the vision tower and the MTP head are not wired
 up yet.
 
-The n-gram rows come from the engram GGUF when `EXL3_QWEN4_ENGRAM` (or the config attribute
-`engram_path`) names one, otherwise from the checkpoint's BF16 shards.
+The n-gram rows (PLE) come from the source `resolve_ngram_source` picks: an engram GGUF file
+(runtime) or a directory holding the BF16 `shard_{i}` tensors (parity runs, conversion
+checks); by default the model directory's own shards. A converted EXL3 model has no shards,
+so it names its engram in a `qwen4_ngram_source.txt` sidecar next to config.json.
 """
 
 from __future__ import annotations
@@ -34,6 +36,23 @@ from ..modules.hyperconnections import ExpandStreams
 from ..modules.arch_specific.qwen4 import Qwen4GatedResidual, Qwen4PLE, Qwen4QSA, Qwen4NgramHash
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..modules.gated_delta_net import GDNState
+
+NGRAM_SIDECAR = "qwen4_ngram_source.txt"
+
+
+def resolve_ngram_source(directory: str, override: str | None = None) -> str | None:
+    """n-gram row source, first match wins: the `ngram_source` config kwarg, the
+    EXL3_QWEN4_NGRAM_SOURCE / EXL3_QWEN4_ENGRAM environment variables, the model directory's
+    sidecar file. A file is an engram GGUF, a directory holds BF16 shards; None means the
+    model directory's own shards."""
+    src = override or os.environ.get("EXL3_QWEN4_NGRAM_SOURCE") or os.environ.get("EXL3_QWEN4_ENGRAM")
+    sidecar = os.path.join(directory, NGRAM_SIDECAR)
+    if not src and os.path.isfile(sidecar):
+        with open(sidecar, encoding = "utf8") as f:
+            src = f.read().strip() or None
+    if src and not os.path.exists(src):
+        raise FileNotFoundError(f"Qwen4 n-gram source not found: {src}")
+    return src
 
 
 class Qwen4MoeConfig(Config):
@@ -89,7 +108,7 @@ class Qwen4MoeConfig(Config):
         self.heads_per_ngram = self.read_cfg(int, t("heads_per_ngram"), no_default)
         self.ngram_vocab_size_base = self.read_cfg(int, t("ngram_vocab_size_base"), no_default)
         self.ngram_seed = self.read_cfg(int, t("seed"), 1234)  # transformers' config default
-        self.engram_path = os.environ.get("EXL3_QWEN4_ENGRAM") or kwargs.get("engram_path")
+        self.engram_path = resolve_ngram_source(directory, kwargs.get("ngram_source"))
 
         # Layers
         self.rms_norm_eps = self.read_cfg(float, t("rms_norm_eps"), no_default)
@@ -155,7 +174,7 @@ class Qwen4MoeModel(Model):
                         rms_norm_eps = config.rms_norm_eps,
                         target_layer_idx = idx,
                         engram_path = config.engram_path,
-                        qmap = "block.ple",
+                        qmap = None,  # PLE projections stay unquantized (scope, Phase 2)
                     )
                 ]
 
@@ -222,7 +241,9 @@ class Qwen4MoeModel(Model):
                 key_routing_gate = "gate",
                 key_shared_gate = "shared_expert_gate",
                 transpose_fused_weights = False,
-                fused_shared_gate = False,  # fused add_sigmoid_gate_proj is wrong on gfx1101
+                # The fused add_sigmoid_gate_proj kernel is wrong on gfx1101 in builds without
+                # the block-reduction fix; the native capability probe sets this for builds with it
+                fused_shared_gate = os.environ.get("EXL3_FUSED_SIGMOID_GATE") == "1",
                 qmap = "block.mlp",
                 interm_dtype = torch.half,
                 out_dtype = torch.float,
@@ -303,3 +324,18 @@ class Qwen4Block(TransformerBlock):
         a = self.attn.optimizer_targets() if self.attn else []
         m = self.mlp.optimizer_targets() if self.mlp else []
         return [self.attn_hc.optimizer_targets(), a, self.mlp_hc.optimizer_targets(), m]
+
+    # The PLE in front of a layer is a separate top-level module whose key ("layers.N.ple")
+    # sits under this block's prefix: exclude it here, or the block would claim the PLE's
+    # tensors a second time (and, reading from the source, the ~41 GB n-gram shards)
+    def _owned(self, stc):
+        skip = f"{self.key}.ple."
+        return [k for k in stc.list_tensors(self.key) if not k.startswith(skip)]
+
+    @override
+    def get_compile_sizes(self, stc):
+        return [stc.get_tensor_size(k) for k in self._owned(stc)]
+
+    @override
+    def get_compile_tensors(self, stc):
+        return {k: stc.get_tensor(k, allow_bf16 = True) for k in self._owned(stc)}

@@ -30,27 +30,27 @@ ROOT = Path(__file__).resolve().parent.parent
 def main() -> int:
     p = argparse.ArgumentParser(description = __doc__)
     p.add_argument("--model-dir", type = Path, default = ROOT / ".runtime/qwen4-tiny")
+    p.add_argument("--ref", type = Path, default = None, help = "reference.pt with the prompts (default: in --model-dir)")
     p.add_argument("--chunks", default = "0,5,4,1", help = "chunk sizes to test; 0 = one shot")
     p.add_argument("--tol", type = float, default = 3e-2, help = "p95 per-token relative error per layer")
     p.add_argument("--control", choices = ("none", "drop-ple", "drop-qsa"), default = "none",
                    help = "negative control: lose the PLE state or the QSA cache between chunks (must FAIL)")
     args = p.parse_args()
 
-    from exllamav3 import Config, Model, Cache
+    import qwen4_engine
     from exllamav3.architecture.qwen4 import Qwen4Block
     from exllamav3.modules.arch_specific.qwen4 import Qwen4PLE
     from exllamav3.model.model import advance_recurrent_states
 
-    ref = torch.load(args.model_dir / "reference.pt", weights_only = False)
+    ref = torch.load(args.ref or args.model_dir / "reference.pt", weights_only = False)
     ids = max(ref["prompts"], key = lambda t: t.shape[1])                    # longest tiny prompt
     T = ids.shape[1]
-    cfg = Config.from_directory(str(args.model_dir))
-    model = Model.from_config(cfg)
     max_tokens = 512
-    cache = Cache(model, max_num_tokens = max_tokens, max_batch_size = 1)
-    model.load(device = "cuda:0")
+    cfg, model, cache = qwen4_engine.load(args.model_dir, cache_tokens = max_tokens)
     eos_at = (ids[0] == cfg.eos_token_id).nonzero().flatten().tolist()
     print(f"prompt T={T}, QSA budget {cfg.indexer_budget}, group {cfg.indexer_compress_ratio}, EOS at {eos_at}")
+    print(f"fused shared gate: {model.modules[model.first_block_idx].mlp.fused_shared_gate}, "
+          f"extension {sys.modules['exllamav3_ext'].__file__}")
 
     tracked = [m for m in model.modules if isinstance(m, (Qwen4Block, Qwen4PLE))]
     name = lambda m: "PLE" if isinstance(m, Qwen4PLE) else f"L{m.layer_idx}"  # noqa: E731

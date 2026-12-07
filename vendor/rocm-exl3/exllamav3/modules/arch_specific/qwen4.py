@@ -90,9 +90,10 @@ class Qwen4GatedResidual(Module):
         self.register_submodule(self.down)
         self.register_submodule(self.up)
         if use_combine:
+            # 4 outputs: kept unquantized and unpadded (80 sites x 128-row padding would be ~170 MB)
             self.inject = Linear(
                 config, f"{key}.block_inject_weight", width, hc_count,
-                qmap = qmap, out_dtype = torch.float, trim_padded_out = True,
+                qmap = None, out_dtype = torch.float, pad_to = 1,
             )
             self.register_submodule(self.inject)
         else:
@@ -101,10 +102,7 @@ class Qwen4GatedResidual(Module):
 
     @override
     def optimizer_targets(self):
-        first = [self.down.optimizer_targets()]
-        if self.inject is not None:
-            first.append(self.inject.optimizer_targets())
-        return [first, [self.up.optimizer_targets()]]
+        return [[self.down.optimizer_targets()], [self.up.optimizer_targets()]]
 
     @override
     def load(self, device: torch.device, **kwargs):
@@ -476,8 +474,8 @@ class Qwen4PLE(Module):
     gate = sqrt|K.Q / sqrt(D)| * sign;   GV = sigmoid(gate) * V    (b, s, H, D)
     X += GV + silu(causal depthwise conv(norm_conv(GV)), kernel K, dilation ngram_size)
 
-    Rows come from the engram GGUF when `engram_path` is set, otherwise from the checkpoint's
-    BF16 `shard_{i}` tensors (parity runs). With recurrent state (generation) the last
+    Rows come from `engram_path`: an engram GGUF file, or a directory with the BF16
+    `shard_{i}` tensors; None means the model directory's own shards (parity runs). With recurrent state (generation) the last
     ngram_size - 1 tokens and the conv window carry across forwards (Qwen4PLELayerState);
     speculative-decoding rollback is not implemented yet.
     """
@@ -526,10 +524,10 @@ class Qwen4PLE(Module):
         return [[self.key_proj.optimizer_targets(), self.value_proj.optimizer_targets()]]
 
     def _open_rows(self):
-        if self.engram_path:
+        if self.engram_path and os.path.isfile(self.engram_path):
             src = _EngramRows(self.engram_path)
         else:
-            src = _BF16ShardRows(self.config.directory, self.shard_prefix)
+            src = _BF16ShardRows(self.engram_path or self.config.directory, self.shard_prefix)
         head_dim = self.ple_embed_dim // self.hash.num_heads
         assert src.dim == head_dim, f"n-gram rows are {src.dim} wide, expected {head_dim}"
         assert src.rows >= self.hash.total_rows, f"n-gram table has {src.rows} rows, hash needs {self.hash.total_rows}"

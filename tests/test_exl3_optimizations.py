@@ -82,6 +82,22 @@ class NativeOptionsTests(unittest.TestCase):
                         configure_native('unused', **{name: value})
                 library.assert_not_called()
 
+    def test_fused_sigmoid_gate_only_on_binaries_with_the_reduction_fix(self):
+        import os
+        def version(): return 1
+        fixed = SimpleNamespace(quantlab_exl3_sigmoid_proj_reduce_abi=version)
+        with patch('ctypes.CDLL', return_value=fixed), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(configure_native('fixed.so', native_smallm=True)['sigmoid_proj_reduce_abi'], 1)
+            self.assertEqual(os.environ['EXL3_FUSED_SIGMOID_GATE'], '1')
+        with patch('ctypes.CDLL', return_value=object()), \
+                patch.dict(os.environ, {'EXL3_FUSED_SIGMOID_GATE': '1'}, clear=True):
+            self.assertIsNone(configure_native('legacy.so', native_smallm=True)['sigmoid_proj_reduce_abi'])
+            self.assertEqual(os.environ['EXL3_FUSED_SIGMOID_GATE'], '0')
+        def bad(): return 2
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_sigmoid_proj_reduce_abi=bad)):
+            with self.assertRaisesRegex(ValueError, 'sigmoid_proj_reduce ABI'):
+                configure_native('unknown.so', native_smallm=True)
+
     def test_narrow_gemm_is_automatic_with_diagnostic_override(self):
         import os
         def version(): return 1

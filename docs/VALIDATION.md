@@ -1,5 +1,136 @@
 # Release validation
 
+## Shared-expert gate fix, candidate build `qwen4-sgfix-v1`: 2026-12-06
+
+`block_reduce_sum_broadcast_f` (`reduction.cuh`) now writes the broadcast slot from lane 0
+only; before, every lane of warp 0 wrote its partial sum and `add_sigmoid_gate_proj` was wrong
+on gfx1101 (docs/QWEN4-PORT-SCOPE.md, Phase 3 item 5). Builds with the fix export
+`quantlab_exl3_sigmoid_proj_reduce_abi`. RX 7800 XT / gfx1101, WSL `EXL3-Runtime`.
+
+- **Build.** `.runtime/gpu-tuning/qwen4-sgfix-v1`, SHA-256
+  `1a2c04e9c86a07f6e23e7961f7c743de3895af534e429fb212c6eb6f337de877`, 160 s. 5 of 118
+  translation units recompiled (`activation.cu` and the four that include `reduction.cuh`:
+  `routing.cu`, `rope_rdna.hip`, `sampling_basic.cu`, `sampling_fused.cu`); the other 113
+  objects are reused unchanged from `inkling2-opt-v3`, so the rest of the source matches the
+  registered build. No exported symbol of opt-v3 is missing.
+- **Kernel check** (`scripts/check_exl3_kernels.py --checks sigmoid-gate`, float64 reference,
+  widths 128-5120, 1-32 rows, saturated and near-zero gate logits, repeat determinism,
+  canaries): 27/27 pass, worst case at 5% of its tolerance (max abs error 4.8e-7). The same
+  check on the registered opt-v3 build fails on its first case (error 0.16 against a 1.4e-4
+  tolerance).
+- **Other model-free suites on the candidate:** smallm 408, highbit-smallm 60, packed-mid 929,
+  hgemm 56, gdn-recurrent 75, gdn-conv 60, narrow-gemm 119, asterkv 25 pass. packed-prefill,
+  mlp-pair, head-tiled, attention-schedule and kv-cache stop with `torch.AcceleratorError: CUDA
+  error: out of memory` (HIP/HSA allocation, e.g. at `torch.empty_like` in check_mlp_pair.py)
+  on the candidate, on the registered opt-v3 build, and on opt-v3 with the pre-port Python of
+  commit 1d0e3b7 (mlp-pair), although 15.25 GiB of VRAM can be allocated in the same
+  environment. So the failure is environmental and not caused by this change or the port's
+  Python; mlp-pair passed (143) when DECODE-PROFILING.md was written. Those suites give no
+  evidence either way about the candidate.
+- **Existing models** (`scripts/check_generation_regression.py`, working source tree, opt-v3
+  .so vs candidate .so, order old/new/old/new with persistent Triton autotuning): Qwenseek
+  27B greedy text identical in all four runs. Inkling-2-Mini (128 tokens): old2 and new2 are
+  identical; old1 and new1 each differ from every other run (old1 vs old2 at character 469,
+  new1 vs old2 at 590). Runs of the same build differ too, so Inkling2's greedy output is not
+  reproducible run to run on this setup (it shares the MoE paths described under Phase 2); the
+  comparison shows no difference attributable to the candidate, not token identity.
+- **Qwen4 with the fused gate:** tiny-checkpoint single-layer replay passes with the fused gate
+  on the candidate and fails on opt-v3 (negative control: same-top-1 0% and 16% on two prompts);
+  the unfused gate passes on the candidate with identical end-to-end numbers. The cache check
+  (one-shot, 5-, 4- and 1-token chunks, so single-token decode) passes on the tiny checkpoint
+  and its EXL3 conversion with the fused gate selected by the capability probe. On the converted
+  35B model at 32-token chunks (fused path), one run differs from an unfused run by about as
+  much as two unfused runs differ from each other (Phase 2 below): long_code assistant KLD
+  0.021 against 0.015-0.019, systems 0.015 against 0.018-0.019. One sample; the deterministic
+  checks above carry the correctness claim. Single-token decode (chunk 1) on the systems
+  prompt: assistant KLD 0.072 (opt-v3, unfused) and 0.081 (candidate, fused), both inside the
+  0.069-0.088 range of the other runs.
+- **Selection:** `configure_native` sets `EXL3_FUSED_SIGMOID_GATE=1` only for a binary
+  exporting the ABI; Qwen4 fuses its shared gate only then. Other models' code is unchanged
+  (they already used the fused kernel, so a registered fixed build corrects them too).
+
+Qwen4's default library (`scripts/run_qwen4_exl3.sh`, `scripts/qwen4_engine.py`), approved
+2026-12-07; `EXL3_EXT_DIR` selects another build. `.runtime/installation.toml`, which the
+runtime uses for Inkling2 and the other models, still names opt-v3.
+
+## Qwen4 Phase 2 EXL3 conversion, profile 1: 2026-12-06
+
+First EXL3 conversion of Qwen4-35B-A3B with the generic converter
+(`scripts/convert_qwen4_exl3.py`), on the RX 7800 XT / gfx1101 in WSL `EXL3-Runtime`, registered
+extension `inkling2-opt-v3` (unchanged). Branch `qwen4-port`.
+
+**Recipe (profile 1).** mul1 codebook. Routed experts 3 bits in all 40 layers (32,212M params),
+GDN 5 (1,007M), QSA attention 5 (273M), shared expert 5 (126M), hyper-connection projections 6
+(340M), head 6. 31,132 quantized tensors at 3.113 bits per weight, 12.31 GiB plus a 0.36 GiB
+head. Not quantized: embeddings, norms, the gated-residual inject projections (fp32 output),
+the router, the shared-expert gate, and the PLE n-gram module, whose rows come from the engram at runtime
+(`qwen4_ngram_source.txt` sidecar in the output).
+
+**Calibration.** 64 rows x 1024 tokens (`scripts/build_qwen4_calibration.py`): ExLlamaV3's
+standard calibration texts (upstream commit f2b83490b42b99575df9937913784d1cc762fbbe), mixed per
+64 rows as wiki 18, c4 8, code 9, multilingual 5, technical 5, tiny stories 2, Qwen4 chat-format
+10, random tokens 7, documents separated by EOS. No Phase 0 evaluation prompt is used. The PLE
+reads its rows from the IQ4_NL engram on the ext4 filesystem during conversion, as at runtime.
+
+**Conversion.** About 490 s per decoder layer, host RSS about 4.8 GB (a 14.8 GB peak while the
+PLE maps the engram). The run was paused overnight and resumed from the converter checkpoint;
+layer 4 was quantized again after the resume. That repeat agreed with the first layer-4 pass to
+about 0.1% (rfn 0.02043 against 0.02045). Per-layer quantization error over all 40 layers: rfn
+0.010-0.066, SQNR 34.9-68.1 dB, the converter's `cos` metric at most 0.0015; head rfn 0.011,
+SQNR 39.1 dB. Output: 14.9 GB in two safetensors files. Exit 0.
+
+**Key check** (`scripts/check_qwen4_exl3_keys.py`): PASS. 125,010 tensors, 31,133 quantized
+linears (the recipe's 31,132 plus the head), 172 FP16 linears, all six PLE tensors, the n-gram
+sidecar naming the engram, and tokenizer.json.
+
+**KLD and same-top-1** (`scripts/eval_qwen4_kld.py`, Phase 0 prompts through the paged cache,
+32- or 128-token prefill chunks). "vs BF16" compares with the transformers BF16 reference;
+"engine floor" is the unquantized engine with the same engram against BF16 (Phase 1). Each
+range covers every run made (3 for most prompts, 9 for systems and long_code), because the
+quantized path is not deterministic between runs (next paragraph).
+
+| Prompt | Tokens | Assistant KLD vs BF16 | Assistant top-1 vs BF16 | Engine floor KLD | All-position KLD vs BF16 |
+|---|---:|---:|---:|---:|---:|
+| coding | 166 | 0.027-0.029 | 95.0-95.8% | 0.0047 | 0.13 |
+| math | 169 | 0.011-0.012 | 99.1-100% | 0.0037 | 0.10-0.11 |
+| systems | 134 | 0.069-0.088 | 88.9-93.8% | 0.022 | 0.12-0.15 |
+| tool_call | 339 | 0.033-0.040 | 96.8% | 0.031 | 0.60-0.63 |
+| multilingual | 125 | 0.070-0.079 | 93.8-95.1% | 0.020 | 0.13-0.15 |
+| long_code | 3,996 | 0.074-0.106 | 83.1-88.3% | 0.023 | 0.70-0.77 |
+
+All-position KLD includes the masked prompt spans (Phase 0), so it is high for the prompts with
+long user turns. VRAM: 13.12 GiB after load, 13.3-13.4 GiB peak; load about 40 s. The scoring
+runs on the CPU: at 512-token chunks the model's own logits plus a GPU scoring buffer ran out of
+memory on the 16 GB card.
+
+**Run-to-run nondeterminism.** Two runs with the same build, settings and inputs differ: assistant
+KLD 0.015-0.019 between them and 93.5-96% same top-1 (all positions on long_code: KLD 0.31-0.33,
+89-90% same top-1). Persistent Triton autotuning (`TRITON_CACHE_AUTOTUNING=1` after a warm-up
+run) does not change this. Within one process, the first difference is the layer-0 MoE output
+(relative 1e-8 to 2e-8) while its separately called children (shared expert, gates) match
+exactly, so it comes from the routed-expert computation inside the fused MoE kernels. The
+grouped prefill kernel (`exl3_moe_prefill_rdna.hip`) accumulates experts into FP32 with
+`atomicAdd`, but turning it off (`EXL3_ROCM_GROUPED_MOE_PREFILL=0`) leaves a difference of the
+same size, so the fallback path is not deterministic either; the exact kernel is not pinned
+down. fp16 rounding of the next layer's input spreads the
+difference to about 1e-4 by layer 2, MoE routing near-ties take it to 0.5% by layer 5, and it
+reaches 6.6% at the logits. These MoE paths are inherited and shared with Inkling2; the port
+did not change them. So differences between runs below about 0.02 assistant KLD are not meaningful, and
+the coding and math quantization cost (0.011-0.029 against a floor of 0.004-0.005) is at or
+near that resolution. A deterministic accumulation option for the grouped MoE kernels is a
+Phase 3 item.
+
+**CPU checks.** `tests/test_qwen4_port.py` covers the recipe helpers, checkpoint staging, the
+GPU lease, calibration packing and n-gram source resolution: 16 tests pass in the runtime venv
+(7 skip on Windows host Python without torch). The full unit suite passes on the host: 925
+tests, 86 skipped.
+
+**Remaining limits.** One profile and one calibration set; the Phase 0 prompts are a small
+evaluation set (about 400 assistant tokens outside long_code), not enough to rank profiles.
+long_code (83-88% top-1) is the weakest result. About 2.4 GiB of VRAM is left for KV cache and
+activations at this size. Speed is not measured here (Phase 3-4). Greedy output of the quantized
+model is not reproducible run to run (see above).
+
 ## Qwen4 Phase 1 PyTorch architecture: 2026-12-06
 
 Qwen4-35B-A3B in the engine as a PyTorch reference path (`architecture/qwen4.py`,

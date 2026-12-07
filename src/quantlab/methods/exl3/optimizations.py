@@ -83,6 +83,9 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
         'inkling2_dspark_v3_abi',
     )
     inkling2_abis = {name: None for name in inkling2_abi_symbols}
+    # add_sigmoid_gate_proj with the lane-0 block-reduction fix (older binaries give wrong
+    # shared-expert gates on gfx1101); Qwen4 fuses its shared gate only on such a binary
+    sigmoid_proj_reduce_abi = None
     if native_smallm:
         library = ctypes.CDLL(str(binary))
         try:
@@ -165,6 +168,16 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
                 if version != 1:
                     raise ValueError('Unsupported ' + name)
                 inkling2_abis[name] = version
+        try:
+            capability = library.quantlab_exl3_sigmoid_proj_reduce_abi
+        except AttributeError:
+            pass
+        else:
+            capability.argtypes = []
+            capability.restype = ctypes.c_int
+            sigmoid_proj_reduce_abi = capability()
+            if sigmoid_proj_reduce_abi != 1:
+                raise ValueError('Unsupported sigmoid_proj_reduce ABI')
     if packed_mid is None:
         packed_mid = packed_mid_abi == 1
     for name, requested in additional.items():
@@ -177,6 +190,7 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
     os.environ['EXL3_PACKED_MID'] = '1' if packed_mid else '0'
     os.environ['EXL3_PACKED_PREFILL'] = '1' if additional['packed_prefill'] else '0'
     os.environ['EXL3_NARROW_GEMM'] = '1' if narrow_gemm else '0'
+    os.environ['EXL3_FUSED_SIGMOID_GATE'] = '1' if sigmoid_proj_reduce_abi == 1 else '0'
     if mlp_warps is None:
         os.environ.pop('EXL3_SMALLM_MLP_WARPS', None)
     else:
@@ -193,6 +207,7 @@ def configure_native(binary, *, smallm_kernel='dot', head_warps=None, prefill_ge
                 head_repacked=head_repacked_abi == 3 and smallm_kernel == 'dot' and head_warps is None,
                 head_repacked_abi=head_repacked_abi,
                 narrow_gemm=narrow_gemm, narrow_gemm_abi=narrow_gemm_abi,
+                sigmoid_proj_reduce_abi=sigmoid_proj_reduce_abi,
                 **additional, **additional_abis, **inkling2_abis)
 
 
