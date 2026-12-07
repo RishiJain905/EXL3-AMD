@@ -203,8 +203,79 @@ class Qwen4GatedResidual(Module):
         # The MTP head consumes the 8192-wide pre-mixer residual of the last trunk layer
         if params.get("qwen4_keep_premixer"):
             params["qwen4_premixer"] = x
+        # MTP drafting: the verifier asks for this site's input (the 8192-wide pre-mixer residual)
+        if self.key in params.get("export_state_norm_keys", ()):
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            states.append(x.flatten(-2).half())
         _, mixed = self._read(x, params)
         return mixed.to(out_dtype or self.out_dtype)
+
+
+# --------------------------------------------------------------------------------------------
+# MTP input
+
+
+class Qwen4MTPInput(Module):
+    """MTP input (`MtpLayerHC`): e = e_proj(enorm(embed(token))), h = h_proj(hnorm(R)) per stream,
+    streams = h + e. R is the target's 8192-wide pre-mixer residual at the previous position
+    (params["target_hidden"], (b, s, H*D)); `x` holds the token ids. The embedding is the
+    target's (attach via `target_embed`). e_proj / h_proj stay FP16 (2 x 2048 x 2048)."""
+
+    def __init__(self, config: Config, key: str, hc_count: int, hidden_size: int, rms_norm_eps: float):
+        super().__init__(config, key, None)
+        self.module_name = "Qwen4MTPInput"
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.rms_norm_eps = rms_norm_eps
+        self.e_proj = Linear(config, f"{key}.fc_embedding", hidden_size, hidden_size, qmap = None, out_dtype = torch.float)
+        self.h_proj = Linear(config, f"{key}.fc_hidden", hidden_size, hidden_size, qmap = None, out_dtype = torch.float)
+        self.register_submodule(self.e_proj)
+        self.register_submodule(self.h_proj)
+        self.enorm_w = None
+        self.hnorm_w = None
+        self.target_embed = None         # weakref to the target's Embedding (set by attach_to)
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        self.enorm_w = _load_1p(self.config, f"{self.key}.pre_fc_norm_embedding.weight", device)
+        self.hnorm_w = _load_1p(self.config, f"{self.key}.pre_fc_norm_hidden.weight", device) \
+            .view(self.hc_count, self.hidden_size)
+
+    @override
+    def unload(self):
+        super().unload()
+        self.enorm_w = self.hnorm_w = None
+
+    @override
+    def get_tensors(self):
+        return {
+            f"{self.key}.pre_fc_norm_embedding.weight": (self.enorm_w - 1.0).contiguous(),
+            f"{self.key}.pre_fc_norm_hidden.weight": (self.hnorm_w.flatten() - 1.0).contiguous(),
+        }
+
+    def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        return x                         # token ids go to the (CPU) target embedding as they are
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        H, D = self.hc_count, self.hidden_size
+        emb_mod = self.target_embed() if self.target_embed is not None else None
+        assert emb_mod is not None, "Qwen4 MTP input needs the target embedding (attach_to)"
+        ids = x if x.device == emb_mod.device or emb_mod.device is None else x.to(emb_mod.device)
+        emb = emb_mod.forward(emb_mod.prepare_for_device(ids, params), params).to(self.device)
+        e = self.e_proj.forward(_rms_1p(emb, self.enorm_w, self.rms_norm_eps).half(), params)   # (b, s, D)
+        r = get_for_device(params, "target_hidden", self.device).float()
+        b, s = r.shape[0], r.shape[1]
+        hn = _rms_1p(r.view(b, s, H, D), self.hnorm_w, self.rms_norm_eps)                     # (b, s, H, D)
+        h = self.h_proj.forward(hn.half(), params)                                              # (b, s, H, D)
+        return (h + e.unsqueeze(-2)).contiguous()
 
 
 # --------------------------------------------------------------------------------------------
@@ -495,8 +566,9 @@ class Qwen4NgramHash:
 class Qwen4PLELayerState:
     """Per-slot PLE state: the last ngram_size - 1 token ids (CPU, for the hash) and the last
     (conv_kernel - 1) * dilation rows of the normalized gated value (device, for the conv).
-    Lives under GDNState next to the GDN layer states; rollback (speculative decoding) is
-    not implemented yet."""
+    Lives under GDNState next to the GDN layer states. For speculative decoding a forward with
+    params["recurrent_history"] records its window and token history (record()), and rewind()
+    restores the state as of n tokens before the end of that forward."""
 
     def __init__(self, module: "Qwen4PLEStateSlot", max_batch_size: int, max_history: int, cache_id: int):
         self.module = module
@@ -509,6 +581,11 @@ class Qwen4PLELayerState:
         self.width = ple.hc_count * ple.hidden_size
         self.conv = None
         self.device = None
+        self.history = {}                # slot -> (window (pad + s, W) device, tokens (n,) CPU)
+
+    def record(self, slots, window: torch.Tensor, hist: torch.Tensor):
+        for i, slot in enumerate(slots):
+            self.history[int(slot)] = (window[i], hist[i])
 
     def get_checkpoint_size(self):
         return self.conv_len * self.width * 4 + self.tokens.shape[1] * 8
@@ -531,8 +608,16 @@ class Qwen4PLELayerState:
             self.conv[idx].zero_()
 
     def rewind(self, slot: int, last_history: int, num_tokens: int):
-        if num_tokens:
-            raise NotImplementedError("Qwen4 PLE state rollback (speculative decoding) is not implemented yet")
+        if not num_tokens:
+            self.history.pop(int(slot), None)
+            return
+        rec = self.history.pop(int(slot), None)
+        assert rec is not None, "Qwen4 PLE rewind without a recorded history forward"
+        window, hist = rec
+        assert num_tokens <= window.shape[0] - self.conv_len, "Qwen4 PLE rewind past the recorded forward"
+        self.conv[slot].copy_(window[:window.shape[0] - num_tokens][-self.conv_len:])
+        keep = hist[:hist.shape[0] - num_tokens]
+        self.tokens[slot].copy_(keep[-self.tokens.shape[1]:])
 
     def stash(self, slot, position: int = 0):
         return self.tokens[slot].clone(), self.conv[slot].cpu()
@@ -721,8 +806,6 @@ class Qwen4PLE(Module):
             assert params.get("autosplit_measure"), "Qwen4PLE needs params['input_ids'] (Model.prepare_inputs)"
             ids = torch.zeros((b, s), dtype = torch.long)
         assert ids.shape == (b, s), "PLE needs the token ids of exactly this forward"
-        if params.get("recurrent_history"):
-            raise NotImplementedError("Qwen4PLE: speculative-decoding history is not implemented yet")
         state, slots = self._state(params)
         history = state.tokens[slots] if state is not None else None
         e = self.embeddings(ids, history)
@@ -753,6 +836,10 @@ class Qwen4PLE(Module):
             state.conv[slots] = window[:, -pad:]
             hist = torch.cat([history, ids.long().cpu()], dim = 1)
             state.tokens[slots] = hist[:, -state.tokens.shape[1]:]
+            # Speculative decoding: keep this forward's full window and token history so the
+            # state can be rewound by up to s tokens (Qwen4PLELayerState.rewind)
+            if params.get("recurrent_history"):
+                state.record(slots, window, hist)
         return x + (gv.flatten(-2) + F.silu(conv)).view(b, s, H, D)
 
 

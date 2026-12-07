@@ -73,6 +73,18 @@ class ConvertRecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no bit-width role"):
             self.conv.tensor_role("model.language_model.layers.1.ple.key_proj")
 
+    def test_tensor_role_mtp_keys(self):
+        cases = {
+            "mtp.layers.0.mlp.experts.3.gate_proj": "expert",
+            "mtp.layers.0.mlp.shared_expert.up_proj": "shared",
+            "mtp.layers.0.self_attn.q_proj": "attn",
+            "mtp.layers.0.attn_hyper_connection.input_mix_weight_down": "hc",
+            "mtp.hyper_connection_mixer.input_mix_weight_up": "hc",
+        }
+        for key, role in cases.items():
+            self.assertEqual(self.conv.tensor_role(key), role, key)
+        self.assertEqual(self.conv.layer_of("mtp.layers.0.mlp.experts.3.gate_proj"), 0)
+
     def test_layer_of(self):
         self.assertEqual(self.conv.layer_of("model.language_model.layers.31.mlp.experts.0.up_proj"), 31)
         self.assertIsNone(self.conv.layer_of("lm_head"))
@@ -194,6 +206,31 @@ class NgramSourceTests(unittest.TestCase):
             os.environ["EXL3_QWEN4_ENGRAM"] = str(b)
             self.assertEqual(self.q.resolve_ngram_source(str(td)), str(b))
             self.assertEqual(self.q.resolve_ngram_source(str(td), str(a)), str(a))
+
+    def test_ple_state_rewind_restores_window_and_history(self):
+        from types import SimpleNamespace
+        ple = SimpleNamespace(hash = SimpleNamespace(ngram_size = 3, eos = 99), conv_kernel_size = 4,
+                              dilation = 3, hc_count = 2, hidden_size = 4)
+        from exllamav3.modules.arch_specific.qwen4 import Qwen4PLELayerState
+        st = Qwen4PLELayerState(SimpleNamespace(ple = ple), max_batch_size = 2, max_history = 4, cache_id = 0)
+        st.alloc("cpu")
+        pad, W = st.conv_len, st.width                                    # 9, 8
+        # A forward of s = 3 tokens on slot 1 after a history of 2 tokens
+        prev = torch.randn(1, pad, W)
+        gvn = torch.randn(1, 3, W)
+        window = torch.cat([prev, gvn], dim = 1)
+        hist = torch.tensor([[5, 6, 7, 8, 9]])                            # 2 history + 3 new tokens
+        st.conv[1] = window[0, -pad:]
+        st.tokens[1] = hist[0, -2:]
+        st.record([1], window, hist)
+        st.rewind(1, 2, 2)                                                # keep only the first new token
+        self.assertTrue(torch.equal(st.conv[1], window[0, :pad + 1][-pad:]))
+        self.assertTrue(torch.equal(st.tokens[1], torch.tensor([6, 7])))
+        st.record([1], window, hist)
+        st.rewind(1, 2, 0)                                                # nothing rejected: state kept
+        self.assertNotIn(1, st.history)
+        with self.assertRaises(AssertionError):
+            st.rewind(1, 2, 1)                                            # no recorded forward left
 
     def test_numpy_ngram_hash_matches_torch_reference(self):
         h = self.q.Qwen4NgramHash(vocab_size = 248320, ngram_size = 3, heads_per_ngram = 8,

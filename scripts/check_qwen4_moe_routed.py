@@ -27,6 +27,7 @@ def main() -> int:
     p.add_argument("--model-dir", type = Path, required = True)
     p.add_argument("--samples", type = int, default = 16)
     p.add_argument("--tol", type = float, default = 2e-2, help = "max median relative difference per layer")
+    p.add_argument("--rows", type = int, default = 1, help = "tokens per forward (the routed decode covers 1-12)")
     args = p.parse_args()
 
     import qwen4_engine
@@ -43,7 +44,7 @@ def main() -> int:
             mlp = m.mlp
             rels = []
             for _ in range(args.samples):
-                y = (torch.randn((1, 1, mlp.hidden_size), generator = g, device = "cuda") * 0.5).half()
+                y = (torch.randn((1, args.rows, mlp.hidden_size), generator = g, device = "cuda") * 0.5).half()
                 mlp.softmax_routed_decode = True
                 a = mlp.forward(y, {}).float()
                 mlp.softmax_routed_decode = False

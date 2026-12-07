@@ -329,6 +329,11 @@ see the TQ bench notes); launch count and host gap from
 
 ### Phase 5: speculative decoding
 
+**Status: done 2026-12-08** (docs/VALIDATION.md, Phase 5): MTP layer quantized (side model,
+`p1-mtp-out`), `Qwen4MTPModel` in the engine, PLE rollback, standalone speculative loop.
+Greedy 1.30-1.54x (K = 2 best, ~73-79 tok/s at short context), sampling 1.22-1.54x. Generator
+integration is part of Phase 6.
+
 - **MTP only** (decided 2026-12-05; no external drafter is downloaded).
   Verification at T ≤ 8 needs rollback of the indexer pooled keys and raw-key
   ring, the PLE token history and conv state, and the GDN state (which

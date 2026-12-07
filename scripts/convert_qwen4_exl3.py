@@ -93,7 +93,9 @@ def layer_of(key: str) -> int | None:
     return None
 
 
-def build_recipe(model, args) -> tuple[dict, dict]:
+def build_recipe(model, args, mtp_model = None) -> tuple[dict, dict]:
+    """Bits per quantized tensor by role. MTP tensors (keys under `mtp.`) take their roles' bits,
+    except routed experts, which take --mtp-expert-bits."""
     from exllamav3.modules.linear import Linear
 
     expert_bits = parse_layer_bits(args.expert_bits, model.config.num_hidden_layers)
@@ -112,8 +114,13 @@ def build_recipe(model, args) -> tuple[dict, dict]:
                 head_numel += n
             elif m.qbits_key == "bits":
                 role = tensor_role(m.key)
-                bits = expert_bits[layer_of(m.key)] if role == "expert" else role_bits[role]
+                if role == "expert":
+                    bits = args.mtp_expert_bits if m.key.startswith("mtp.") else expert_bits[layer_of(m.key)]
+                else:
+                    bits = role_bits[role]
                 tensors[m.key] = bits
+                if m.key.startswith("mtp."):
+                    role = "mtp_" + role
                 s = stats.setdefault(role, [0, 0])
                 s[0] += n
                 s[1] += n * bits
@@ -122,13 +129,15 @@ def build_recipe(model, args) -> tuple[dict, dict]:
         for sm in m.modules:
             walk(sm)
 
-    for m in model.modules:
+    for m in model.modules + (mtp_model.modules if mtp_model is not None else []):
         walk(m)
-    numel = sum(s[0] for s in stats.values())
-    bits = sum(s[1] for s in stats.values())
+    trunk = {r: v for r, v in stats.items() if not r.startswith("mtp_")}
+    numel = sum(s[0] for s in trunk.values())
+    bits = sum(s[1] for s in trunk.values())
     report = dict(
         roles = {r: dict(params_m = round(s[0] / 1e6, 1), bpw = round(s[1] / s[0], 3)) for r, s in stats.items()},
         quantized_bpw = round(bits / numel, 4),
+        mtp_gib = round(sum(s[1] for r, s in stats.items() if r.startswith("mtp_")) / 8 / 2**30, 3),
         quantized_gib = round(bits / 8 / 2**30, 2),
         head_gib = round(head_numel * args.head_bits / 8 / 2**30, 2),
         unquantized_linear_gib = round(unquantized_numel * 2 / 2**30, 2),
@@ -153,6 +162,10 @@ def main() -> int:
     p.add_argument("--gdn-bits", type = int, default = 5)
     p.add_argument("--attn-bits", type = int, default = 5)
     p.add_argument("--hc-bits", type = int, default = 6)
+    p.add_argument("--mtp-expert-bits", type = int, default = 4, help = "MTP routed-expert bits")
+    p.add_argument("--add-mtp", action = "store_true",
+                   help = "with --resume on a finished job: add the MTP layer's tensors to the job's "
+                          "strategy, quantize it as the converter's side model and compile to --out-dir")
     p.add_argument("--head-bits", type = int, default = 6)
     p.add_argument("--codebook", default = "mul1")
     p.add_argument("--max-module", type = int, default = None, help = "stop after this many modules (pilot)")
@@ -167,7 +180,8 @@ def main() -> int:
     from exllamav3 import Config, Model
     cfg = Config.from_directory(str(args.stage_dir))
     assert cfg.architecture == "Qwen4MoeForConditionalGeneration", cfg.architecture
-    recipe, report = build_recipe(Model.from_config(cfg), args)
+    mtp_model = Model.from_config(cfg, component = "mtp") if "mtp" in cfg.model_classes else None
+    recipe, report = build_recipe(Model.from_config(cfg), args, mtp_model)
     print(json.dumps(report, indent = 1), flush = True)
     args.work_dir.mkdir(parents = True, exist_ok = True)
     recipe_path = args.work_dir / "qwen4_recipe.yaml"
@@ -177,6 +191,17 @@ def main() -> int:
     (args.work_dir / "qwen4_recipe_report.json").write_text(json.dumps(report, indent = 1), encoding = "utf8")
     if args.dry_run:
         return 0
+    if args.add_mtp:
+        # The converter keeps the strategy stored in the job (args.json), not the recipe file
+        assert args.resume, "--add-mtp resumes a finished job"
+        assert mtp_model is not None, "the checkpoint config declares no MTP layer"
+        job_args = args.work_dir / "args.json"
+        stored = json.loads(job_args.read_text(encoding = "utf8"))
+        mtp = {k: v for k, v in recipe["tensors"].items() if k.startswith("mtp.")}
+        assert mtp, "no MTP tensors in the recipe"
+        stored["recipe_strategy"].update(mtp)
+        job_args.write_text(json.dumps(stored, indent = 4), encoding = "utf8")
+        print(f"added {len(mtp)} MTP tensors to the job strategy")
 
     # As scripts/run_exl3_conversion.py: keep fatal tracebacks, forbid C++ JIT builds (the
     # registered extension is used as is), and opt into the patched quantizer's compact host

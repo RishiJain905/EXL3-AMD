@@ -1,5 +1,73 @@
 # Release validation
 
+## Qwen4 Phase 5: MTP speculative decoding: 2026-12-08
+
+**MTP weights.** The checkpoint carries the MTP layer (31 `mtp.*` tensors, 0.859 B parameters,
+in shards 31-33). It is one QSA decoder layer with gated-residual sites and MoE, plus input
+fusion (`fc_embedding`, `fc_hidden`, grouped `pre_fc_norm_*`) and its own mixer, as
+transformers' `MtpLayerHC`. `scripts/convert_qwen4_exl3.py --resume --add-mtp` adds its tensors
+to the finished job's strategy (MTP routed experts 4 bits via `--mtp-expert-bits`, other roles
+as the trunk) and runs the converter's side-model path, which quantizes the MTP layer without
+calibration and compiles to a new directory, `.runtime/qwen4-convert/p1-mtp-out` (15 GB; MTP
+0.40 GiB). The resume re-quantized the trunk's final mixer and head (the job checkpoint
+preceded them). New trunk, KLD against BF16 at 128-token prefill: coding 0.028, math 0.010,
+systems 0.077, tool_call 0.037, multilingual 0.076, long_code 0.106 (the top of its range);
+key check PASS; VRAM 13.14 GiB, 13.58 GiB with the MTP layer and its cache loaded.
+
+**Engine.**
+- `Qwen4MTPModel` (`architecture/qwen4.py`, the config's `mtp` component): `Qwen4MTPInput`
+  (e = e_proj(enorm(embed(t))), h = h_proj(hnorm(R)) per 2048-wide stream, h + e), one QSA
+  block from the trunk's block builder (`_qwen4_block`, now shared), and the MTP mixer; the
+  target's embedding and lm_head are borrowed (`attach_to`).
+- The target's final mixer exports its input (the 8192-wide pre-mixer residual) when asked
+  (`export_state_norm_keys`).
+- PLE rollback: a forward with `recurrent_history` records its window and token history, and
+  `Qwen4PLELayerState.rewind(n)` restores the state n tokens before its end (unit test).
+- `scripts/qwen4_engine.py`: `load(..., max_history = K)` sizes the recurrent history.
+
+**Draft quality** (`scripts/check_qwen4_mtp.py`, teacher forced: the draft at position p takes
+token p and the target's residual at p - 1, and its prediction is compared with the target's at
+p, the acceptance of one draft per round). Assistant positions, draft vs quantized target:
+coding 94%, math 98%, systems 75%, tool_call 99%, multilingual 79%, long_code 69% (all
+positions, including user turns: 45-77%).
+
+**Speculative decoding** (`scripts/qwen4_spec_decode.py`, standalone loop; the draft takes the
+tokens confirmed since its last round with the target's residuals, chains K - 1 drafts on its
+own pre-mixer residual; the target verifies K + 1 tokens with recurrent history, rewinds GDN
+and PLE by the rejected count). 160 tokens, interleaved plain then speculative per process:
+
+| Prompt | Plain tok/s | K = 1 | K = 2 | K = 3 | K = 4 |
+|---|---:|---:|---:|---:|---:|
+| coding | 50-54 | 76.4 (1.45x, 1.85 tok/round) | 76.7 (1.54x, 2.24) | 32.9 | 55.7 (2.09) |
+| math | 53-54 | 70.0 (1.30x, 1.73) | 78.6 (1.49x, 2.30) | 42.7 | |
+| systems | 52-54 | 74.0 (1.37x, 1.83) | 72.6 (1.40x, 2.12) | 39.6 | 57.0 (2.15) |
+| multilingual | 53-58 | 79.0 (1.37x, 1.85) | 72.2 (1.35x, 2.09) | 44.1 | |
+
+Draft acceptance: K = 1 73-86%, K = 2 56-65% per draft, K = 4 27-29%. K = 3 verifies 4 rows,
+which the small-M kernels for 5/6-bit projections do not take (they cover 2, 3 and 5 rows), so
+every such linear falls back to one call per row. K = 2 is the best greedy setting (mean
+1.45x).
+
+Sampling (temperature 0.7, top-k 20, top-p 0.95; exact speculative sampling with the repo's
+`spec_sampling.filtered_probs` / `speculative_verify`: accept with min(1, p/q), resample from
+max(0, p - q), bonus from p): coding K = 1 1.45-1.54x over four seeds (acceptance 80-90%),
+K = 2 1.37-1.53x; systems K = 1 1.48x, K = 2 1.22x. Plain sampling runs at 40-45 tok/s here
+because this reference sampler filters the full vocabulary in PyTorch each step.
+
+**Output quality.** Greedy speculative output is not token-identical to single-row greedy
+decoding: verification runs K + 1 rows, and multi-row numerics (GDN's multi-token kernels,
+amplified by MoE routing near-ties; per-module trace in `.runtime/debug_verify_mod.py`)
+resolve some tokens differently, as prefill does run to run. Both continuations score alike
+under the target (teacher forced): mean log-probability per token, plain vs speculative,
+coding -0.157 / -0.165, math -0.249 / -0.473 and -0.372 / -0.322, systems -0.336 / -0.314,
+multilingual -0.293 / -0.178, with differences in both directions; both pick the target's
+argmax 92-99% of the time. Sampled coding continuations over four seeds at K = 2: mean -0.52
+plain, -0.51 speculative.
+
+**Limits.** The loop is standalone; generator and serving integration is Phase 6. The MTP layer
+is quantized without calibration. Speculative output is equivalent in quality, not identical,
+to single-row decoding.
+
 ## Qwen4 Phase 4 exit: 2026-12-08
 
 - **Fused norm + RoPE verified on real weights.** `check_qwen4_qsa_sparse.py --compare rope`

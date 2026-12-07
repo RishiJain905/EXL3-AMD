@@ -17,6 +17,7 @@ so it names its engram in a `qwen4_ngram_source.txt` sidecar next to config.json
 from __future__ import annotations
 
 import os
+import weakref
 import torch
 from typing_extensions import override
 
@@ -33,7 +34,7 @@ from ..modules import (
 )
 from ..modules.attn import prepare_for_attn
 from ..modules.hyperconnections import ExpandStreams
-from ..modules.arch_specific.qwen4 import Qwen4GatedResidual, Qwen4PLE, Qwen4QSA, Qwen4NgramHash
+from ..modules.arch_specific.qwen4 import Qwen4GatedResidual, Qwen4PLE, Qwen4QSA, Qwen4NgramHash, Qwen4MTPInput
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..modules.gated_delta_net import GDNState
 
@@ -120,12 +121,122 @@ class Qwen4MoeConfig(Config):
         self.layer_types = ["linear_attention" if lt == "linear_attention" else "indexed_attention"
                             for lt in layer_types]
 
-        # MTP: read but not wired up yet (Phase 5)
+        # MTP (Phase 5): one QSA layer with HC and MoE, drafted from the pre-mixer residual
         self.mtp_num_hidden_layers = self.read_cfg(int, t("mtp_num_hidden_layers"), 0)
+        if self.mtp_num_hidden_layers > 0:
+            self.model_classes["mtp"] = Qwen4MTPModel
 
     @override
     def default_max_position_embeddings(self):
         return 262144
+
+
+def _qwen4_block(config, key: str, idx: int, gr, layer_type: str | None = None):
+    """One decoder layer (GDN or QSA attention, MoE, attention/MLP gated-residual sites), as in
+    the trunk; also used for the MTP layer (key prefix `mtp.layers.N`, layer_type given)."""
+    D = config.hidden_size
+    if (layer_type or config.layer_types[idx]) == "linear_attention":
+        attn = GatedDeltaNet(
+            config = config,
+            key = f"{key}.linear_attn",
+            layer_idx = idx,
+            hidden_size = D,
+            k_head_dim = config.linear_key_head_dim,
+            v_head_dim = config.linear_value_head_dim,
+            num_k_heads = config.linear_num_key_heads,
+            num_v_heads = config.linear_num_value_heads,
+            rms_norm_eps = config.rms_norm_eps,
+            conv_kernel_size = config.linear_conv_kernel_dim,
+            key_a_log = "A_log",
+            key_dt_bias = "dt_bias",
+            key_conv1d = "conv1d",
+            key_qkv = "in_proj_qkv",
+            key_z = "in_proj_z",
+            key_b = "in_proj_b",
+            key_a = "in_proj_a",
+            key_o = "out_proj",
+            norm = GatedRMSNorm(
+                config, f"{key}.linear_attn.norm", config.rms_norm_eps,
+                out_dtype = torch.half, activation = config.gdn_gate,
+            ),
+            qmap = "block.attn",
+            out_dtype = torch.float,
+            select_hq_bits = 2,
+        )
+    else:
+        attn = Qwen4QSA(
+            config = config,
+            key = f"{key}.self_attn",
+            layer_idx = idx,
+            hidden_size = D,
+            head_dim = config.head_dim,
+            num_q_heads = config.num_q_heads,
+            num_kv_heads = config.num_kv_heads,
+            rope_theta = config.rope_theta,
+            partial_rotary_factor = config.partial_rotary_factor,
+            index_n_heads = config.indexer_n_heads,
+            index_head_dim = config.indexer_head_dim,
+            index_budget = config.indexer_budget,
+            compress_ratio = config.indexer_compress_ratio,
+            rms_norm_eps = config.rms_norm_eps,
+            qmap = "block.attn",
+            out_dtype = torch.float,
+        )
+
+    mlp = BlockSparseMLP(
+        config = config,
+        key = f"{key}.mlp",
+        hidden_size = D,
+        intermediate_size = config.moe_intermediate_size,
+        num_experts = config.num_experts,
+        num_experts_per_tok = config.num_experts_per_tok,
+        key_up = "experts.{expert_idx}.up_proj",
+        key_gate = "experts.{expert_idx}.gate_proj",
+        key_down = "experts.{expert_idx}.down_proj",
+        key_gate_up_split = "experts.gate_up_proj",
+        key_down_split = "experts.down_proj",
+        key_routing_gate = "gate",
+        key_shared_gate = "shared_expert_gate",
+        transpose_fused_weights = False,
+        # The fused add_sigmoid_gate_proj kernel is wrong on gfx1101 in builds without
+        # the block-reduction fix; the native capability probe sets this for builds with it
+        fused_shared_gate = os.environ.get("EXL3_FUSED_SIGMOID_GATE") == "1",
+        qmap = "block.mlp",
+        interm_dtype = torch.half,
+        out_dtype = torch.float,
+        shared_experts = GatedMLP(
+            config = config,
+            key = f"{key}.mlp.shared_expert",
+            hidden_size = D,
+            intermediate_size = config.shared_expert_intermediate_size,
+            key_up = "up_proj",
+            key_gate = "gate_proj",
+            key_down = "down_proj",
+            qmap = "block.mlp",
+            interm_dtype = torch.half,
+            out_dtype = torch.float,
+            select_hq_bits = 2,
+        ),
+    )
+    # Fused routed decode with softmax top-k routing (EXL3_MOE_ROUTING_SOFTMAX=1 on binaries
+    # exporting quantlab_exl3_moe_routing_softmax_abi; EXL3_QWEN4_MOE_ROUTED=0 opts out)
+    mlp.softmax_routed_decode = os.environ.get("EXL3_QWEN4_MOE_ROUTED", "1") != "0"
+    # EXL3_QWEN4_DETERMINISTIC=1: multi-row MoE forwards run one row at a time. Every
+    # multi-row expert path accumulates with atomics and varies run to run (from 2 rows
+    # up); the single-row path is bitwise reproducible. Slower prefill: a validation and
+    # reproducibility mode (docs/QWEN4-PORT-SCOPE.md, Phase 3 item 7).
+    if os.environ.get("EXL3_QWEN4_DETERMINISTIC") == "1":
+        _rowwise_forward(mlp)
+
+    return Qwen4Block(
+        config = config,
+        key = key,
+        layer_idx = idx,
+        attn = attn,
+        attn_hc = gr(f"{key}.attn_hyper_connection", "attn"),
+        mlp = mlp,
+        mlp_hc = gr(f"{key}.mlp_hyper_connection", "mlp"),
+    )
 
 
 class Qwen4MoeModel(Model):
@@ -178,110 +289,7 @@ class Qwen4MoeModel(Model):
                     )
                 ]
 
-            if config.layer_types[idx] == "linear_attention":
-                attn = GatedDeltaNet(
-                    config = config,
-                    key = f"{key}.linear_attn",
-                    layer_idx = idx,
-                    hidden_size = D,
-                    k_head_dim = config.linear_key_head_dim,
-                    v_head_dim = config.linear_value_head_dim,
-                    num_k_heads = config.linear_num_key_heads,
-                    num_v_heads = config.linear_num_value_heads,
-                    rms_norm_eps = config.rms_norm_eps,
-                    conv_kernel_size = config.linear_conv_kernel_dim,
-                    key_a_log = "A_log",
-                    key_dt_bias = "dt_bias",
-                    key_conv1d = "conv1d",
-                    key_qkv = "in_proj_qkv",
-                    key_z = "in_proj_z",
-                    key_b = "in_proj_b",
-                    key_a = "in_proj_a",
-                    key_o = "out_proj",
-                    norm = GatedRMSNorm(
-                        config, f"{key}.linear_attn.norm", config.rms_norm_eps,
-                        out_dtype = torch.half, activation = config.gdn_gate,
-                    ),
-                    qmap = "block.attn",
-                    out_dtype = torch.float,
-                    select_hq_bits = 2,
-                )
-            else:
-                attn = Qwen4QSA(
-                    config = config,
-                    key = f"{key}.self_attn",
-                    layer_idx = idx,
-                    hidden_size = D,
-                    head_dim = config.head_dim,
-                    num_q_heads = config.num_q_heads,
-                    num_kv_heads = config.num_kv_heads,
-                    rope_theta = config.rope_theta,
-                    partial_rotary_factor = config.partial_rotary_factor,
-                    index_n_heads = config.indexer_n_heads,
-                    index_head_dim = config.indexer_head_dim,
-                    index_budget = config.indexer_budget,
-                    compress_ratio = config.indexer_compress_ratio,
-                    rms_norm_eps = config.rms_norm_eps,
-                    qmap = "block.attn",
-                    out_dtype = torch.float,
-                )
-
-            mlp = BlockSparseMLP(
-                config = config,
-                key = f"{key}.mlp",
-                hidden_size = D,
-                intermediate_size = config.moe_intermediate_size,
-                num_experts = config.num_experts,
-                num_experts_per_tok = config.num_experts_per_tok,
-                key_up = "experts.{expert_idx}.up_proj",
-                key_gate = "experts.{expert_idx}.gate_proj",
-                key_down = "experts.{expert_idx}.down_proj",
-                key_gate_up_split = "experts.gate_up_proj",
-                key_down_split = "experts.down_proj",
-                key_routing_gate = "gate",
-                key_shared_gate = "shared_expert_gate",
-                transpose_fused_weights = False,
-                # The fused add_sigmoid_gate_proj kernel is wrong on gfx1101 in builds without
-                # the block-reduction fix; the native capability probe sets this for builds with it
-                fused_shared_gate = os.environ.get("EXL3_FUSED_SIGMOID_GATE") == "1",
-                qmap = "block.mlp",
-                interm_dtype = torch.half,
-                out_dtype = torch.float,
-                shared_experts = GatedMLP(
-                    config = config,
-                    key = f"{key}.mlp.shared_expert",
-                    hidden_size = D,
-                    intermediate_size = config.shared_expert_intermediate_size,
-                    key_up = "up_proj",
-                    key_gate = "gate_proj",
-                    key_down = "down_proj",
-                    qmap = "block.mlp",
-                    interm_dtype = torch.half,
-                    out_dtype = torch.float,
-                    select_hq_bits = 2,
-                ),
-            )
-            # Fused routed decode with softmax top-k routing (EXL3_MOE_ROUTING_SOFTMAX=1 on binaries
-            # exporting quantlab_exl3_moe_routing_softmax_abi; EXL3_QWEN4_MOE_ROUTED=0 opts out)
-            mlp.softmax_routed_decode = os.environ.get("EXL3_QWEN4_MOE_ROUTED", "1") != "0"
-            # EXL3_QWEN4_DETERMINISTIC=1: multi-row MoE forwards run one row at a time. Every
-            # multi-row expert path accumulates with atomics and varies run to run (from 2 rows
-            # up); the single-row path is bitwise reproducible. Slower prefill: a validation and
-            # reproducibility mode (docs/QWEN4-PORT-SCOPE.md, Phase 3 item 7).
-            if os.environ.get("EXL3_QWEN4_DETERMINISTIC") == "1":
-                _rowwise_forward(mlp)
-
-            self.modules += [
-                Qwen4Block(
-                    config = config,
-                    key = key,
-                    layer_idx = idx,
-                    attn = attn,
-                    attn_hc = gr(f"{key}.attn_hyper_connection", "attn"),
-                    mlp = mlp,
-                    mlp_hc = gr(f"{key}.mlp_hyper_connection", "mlp"),
-                )
-            ]
+            self.modules += [_qwen4_block(config, key, idx, gr)]
 
         self.last_kv_module_idx = len(self.modules) - 1
 
@@ -363,3 +371,77 @@ class Qwen4Block(TransformerBlock):
     @override
     def get_compile_tensors(self, stc):
         return {k: stc.get_tensor(k, allow_bf16 = True) for k in self._owned(stc)}
+
+
+class Qwen4MTPModel(Model):
+    """Qwen4 MTP draft (`MtpModel` / `MtpLayerHC`): input fusion of the target's pre-mixer
+    residual at position t with the embedding of token t + 1 (Qwen4MTPInput), one QSA decoder
+    layer with gated-residual sites and MoE (its own KV / indexer cache), and the MTP mixer. The
+    mixer output goes through the target's lm_head (sample_from_state). For chained drafts the
+    layer's own pre-mixer residual is left in params["qwen4_premixer"]."""
+
+    def __init__(self, config: Qwen4MoeConfig, **kwargs):
+        super().__init__(config, **kwargs)
+        H, D = config.hc_count, config.hidden_size
+        assert config.mtp_num_hidden_layers == 1, "Qwen4 MTP: one layer supported"
+
+        def gr(key: str, site: str, combine: bool = True):
+            return Qwen4GatedResidual(
+                config = config, key = key, hc_count = H, hidden_size = D, hc_lowrank = config.hc_lowrank,
+                rms_norm_eps = config.rms_norm_eps, use_combine = combine, qmap = f"block.{site}_hc",
+            )
+
+        self.input_layer = Qwen4MTPInput(config, "mtp", H, D, config.rms_norm_eps)
+        self.modules = [self.input_layer]
+        self.first_block_idx = len(self.modules)
+        self.modules.append(_qwen4_block(config, "mtp.layers.0", 0, gr, layer_type = "indexed_attention"))
+        self.last_kv_module_idx = len(self.modules) - 1
+        self.mixer = gr("mtp.hyper_connection_mixer", "head", combine = False)
+        self.modules.append(self.mixer)
+
+        self.caps.update({
+            "supports_tp": False,
+            "attach_target": True,
+            "mtp_draft": True,
+            "default_draft_size": 1,
+            "autosplit_load_fwd": False,
+        })
+        self.target_embed = None
+        self.target_lm_head = None
+        self.attached_model = None
+
+    @override
+    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
+        return prepare_for_attn(input_ids, params)
+
+    @override
+    def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
+        raise NotImplementedError("MTP draft model does not have its own chat template")
+
+    def attach_to(self, target):
+        """Borrow the target's embedding and lm_head, and ask it to export its final mixer's input
+        (the pre-mixer residual) when verifying."""
+        self.attached_model = weakref.ref(target)
+        emb = next(m for m in target.modules if isinstance(m, Embedding))
+        self.target_embed = weakref.ref(emb)
+        self.input_layer.target_embed = self.target_embed
+        self.target_lm_head = weakref.ref(target.modules[target.logit_layer_idx])
+        target_mixer = target.modules[target.logit_layer_idx - 1]
+        assert isinstance(target_mixer, Qwen4GatedResidual), "expected the final mixer before lm_head"
+        self.draft_verifier_params.update({"export_state_norm_keys": {target_mixer.key}})
+
+    def default_load_shape_dtype(self, chunk_size):
+        return (1, 1), torch.long
+
+    def default_load_params(self, max_chunk_size):
+        return {}
+
+    def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
+        lm = self.target_lm_head()
+        logits = lm.forward(lm.prepare_for_device(state, params), params)
+        if params.get("export_draft_conf"):
+            logits = logits[..., :self.attached_model().config.vocab_size]
+            conf, ids = torch.max(logits, dim = -1)
+            params["draft_conf"] = conf
+            return ids
+        return torch.argmax(logits, dim = -1)

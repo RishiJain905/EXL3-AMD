@@ -43,7 +43,8 @@ def gpu_lease(run: str, lock: Path = ROOT / "artifacts/locks/local-gpu.lock"):
             pass
 
 
-def load(model_dir: Path, cache_tokens: int | None = None, ext_so: Path | None = None, device: str = "cuda:0"):
+def load(model_dir: Path, cache_tokens: int | None = None, ext_so: Path | None = None, device: str = "cuda:0",
+         max_history: int = 0):
     """(config, model, cache or None). The extension is DEFAULT_EXT unless `ext_so` /
     EXL3_EXT_SO names another build. It is loaded from that file, so the capability probe and
     the kernels agree."""
@@ -75,7 +76,9 @@ def load(model_dir: Path, cache_tokens: int | None = None, ext_so: Path | None =
         native_packed_prefill = native.get("packed_prefill", True),
     )
     model = Model.from_config(cfg)
-    cache = Cache(model, max_num_tokens = cache_tokens, max_batch_size = 1) if cache_tokens else None
+    # max_history: rollback depth for speculative decoding (GDN / PLE per-token history)
+    cache = (Cache(model, max_num_tokens = cache_tokens, max_batch_size = 1, max_history = max_history)
+             if cache_tokens else None)
     model.load(device = device)
     for m in model.modules:
         prepare_loaded_module(m)
