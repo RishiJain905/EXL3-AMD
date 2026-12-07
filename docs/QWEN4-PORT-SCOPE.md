@@ -270,7 +270,9 @@ validator against the CPU reference.
    `EXL3_FUSED_SIGMOID_GATE`; Qwen4 fuses its shared gate only when it is 1. On older builds Qwen4 passes `fused_shared_gate = False` to `BlockSparseMLP`
    (opt-in; other models keep the fused path), which uses the separate gate
    projection and the exact `add_sigmoid_gate` kernel.
-6. **PLE:**
+6. **PLE:** (2026-12-07: NumPy hash, pinned non-blocking upload and an engram
+   page-cache prewarm took it from 4.3 to 0.9 ms per decode token; the remaining
+   GPU ops are small)
    - hashing on the host;
    - row gather into pinned staging;
    - small GPU kernels for key/value/gate and the dilation-3 conv.

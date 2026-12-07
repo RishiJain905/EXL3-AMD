@@ -93,6 +93,7 @@ def main() -> int:
                         wrap(hc.inject, "HC inject linear")
                 elif isinstance(m, Qwen4PLE):
                     wrap(m, "PLE")
+                    wrap(m, "PLE: n-gram rows (host hash, gather, upload)", "embeddings")
                 elif isinstance(m, Qwen4GatedResidual):
                     wrap(m, "final mixer")
                 elif m.key == "lm_head":
@@ -149,7 +150,7 @@ def main() -> int:
                     "QSA: selection (indexer)", 0.0) - per_tok.get("QSA: projections", 0.0)
             inner = sum(per_tok.get(k, 0.0) for k in ("GDN", "QSA", "MoE", "HC residual write")) + mix
             per_tok["block other"] = block - inner
-            in_block = ("GDN", "QSA", "MoE", "QSA: selection (indexer)", "QSA: projections",
+            in_block = ("GDN", "QSA", "MoE", "QSA: selection (indexer)", "PLE: n-gram rows (host hash, gather, upload)", "QSA: projections",
                         "QSA: rest (rope, cache I/O, attention)", "HC residual write", "HC down linear", "HC up linear",
                         "HC inject linear", "HC mix glue (norm, casts, silu, sigmoid, mean)", "block other")
             gpu = block + sum(v for k, v in per_tok.items() if k not in in_block)

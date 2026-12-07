@@ -273,6 +273,27 @@ class _EngramRows:
         self.row_bytes = self.dim // 32 * 18
         self.data = np.memmap(path, dtype = np.uint8, mode = "r", offset = data_offset,
                               shape = (self.rows, self.row_bytes))
+        self._prewarm()
+
+    def _prewarm(self):
+        """Read the whole file once in a background thread so the page cache holds it: a decode
+        token's 16 scattered rows cost ~4 ms from disk and ~12 us from the cache. The cache is
+        reclaimable (evicted under memory pressure, never an allocation failure).
+        EXL3_QWEN4_ENGRAM_PREWARM=0 skips it."""
+        if os.environ.get("EXL3_QWEN4_ENGRAM_PREWARM", "1") == "0":
+            return
+        import threading
+
+        def run(path):
+            buf = bytearray(64 << 20)
+            try:
+                with open(path, "rb", buffering = 0) as fh:
+                    while fh.readinto(buf):
+                        pass
+            except OSError:
+                pass
+
+        threading.Thread(target = run, args = (self.path,), daemon = True, name = "engram-prewarm").start()
 
     def gather(self, rows: np.ndarray) -> torch.Tensor:
         raw = np.asarray(self.data[rows]).reshape(len(rows), self.dim // 32, 18)
@@ -413,7 +434,48 @@ class Qwen4NgramHash:
         return out
 
     def rows(self, ids: torch.Tensor, history: torch.Tensor | None = None) -> torch.Tensor:
-        """(b, s) token ids -> (b, s, num_heads) int64 rows."""
+        """(b, s) token ids -> (b, s, num_heads) int64 rows. NumPy implementation of rows_torch,
+        bit-exact (wrapping int64 multiply, xor, remainder with the divisor's sign) and much
+        cheaper per decode token than dozens of tiny CPU tensor ops."""
+        ids = ids.long().cpu().numpy()
+        b = ids.shape[0]
+        if history is None:
+            hist_np = np.full((b, self.ngram_size - 1), self.eos, dtype = np.int64)
+        else:
+            hist_np = history.long().cpu().numpy()
+        hist = np.concatenate([hist_np, ids], axis = 1)
+        n_tot = hist.shape[1]
+        start = hist_np.shape[1]
+        pos = np.arange(n_tot)
+        eos_pos = np.where(hist == self.eos, pos, -1)
+        prev_incl = np.maximum.accumulate(eos_pos, axis = 1)
+        prev = np.concatenate([np.full((b, 1), -1, dtype = np.int64), prev_incl[:, :-1]], axis = 1)
+        in_seg = pos[None, :] - (prev + 1)
+        sh = []
+        for j in range(self.ngram_size):
+            src = np.maximum(pos - j, 0)
+            valid = (in_seg >= j) & (pos - j >= 0)[None, :]
+            sh.append(np.where(valid, hist[:, src], self.eos)[:, start:])
+        mult, sizes_all, offs_all = self._np_consts()
+        blocks = []
+        with np.errstate(over = "ignore"):
+            for n in range(2, self.ngram_size + 1):
+                mixed = sh[0] * mult[0]
+                for j in range(1, n):
+                    mixed = np.bitwise_xor(mixed, sh[j] * mult[j])
+                h0 = (n - 2) * self.heads_per_ngram
+                sizes = sizes_all[h0:h0 + self.heads_per_ngram]
+                offs = offs_all[h0:h0 + self.heads_per_ngram]
+                blocks.append(np.remainder(mixed[..., None], sizes) + offs)
+        return torch.from_numpy(np.concatenate(blocks, axis = -1))
+
+    def _np_consts(self):
+        if getattr(self, "_np", None) is None:
+            self._np = (self.mult.numpy(), self.sizes.numpy(), self.offsets.numpy())
+        return self._np
+
+    def rows_torch(self, ids: torch.Tensor, history: torch.Tensor | None = None) -> torch.Tensor:
+        """Reference implementation of rows() with CPU tensor ops (kept for checks)."""
         ids = ids.long().cpu()
         if history is None:
             history = torch.full((ids.shape[0], self.ngram_size - 1), self.eos, dtype = torch.long)
@@ -663,7 +725,13 @@ class Qwen4PLE(Module):
             raise NotImplementedError("Qwen4PLE: speculative-decoding history is not implemented yet")
         state, slots = self._state(params)
         history = state.tokens[slots] if state is not None else None
-        e = self.embeddings(ids, history).to(x.device).half()
+        e = self.embeddings(ids, history)
+        if x.device.type == "cuda":
+            # Pinned + non_blocking: a pageable copy blocks the host until all queued GPU work
+            # (embedding, layer 0) has run, a pipeline stall per token. The caching host
+            # allocator reuses a pinned block only after its copy has completed.
+            e = e.pin_memory().to(x.device, non_blocking = True)
+        e = e.to(x.device).half()
         k = _rms_1p(self.key_proj.forward(e, params).view(b, s, H, D), self.norm_key, self.rms_norm_eps)
         v = self.value_proj.forward(e, params)                                     # (b, s, D) fp32
         q = _rms_1p(x, self.norm_query, self.rms_norm_eps)

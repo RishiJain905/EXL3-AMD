@@ -1,5 +1,25 @@
 # Release validation
 
+## Qwen4 Phase 3 decode, step 5: PLE host path: 2026-12-07
+
+The PLE spent 3.5 of its 4.3 ms per decode token on the host. Measured per step
+(`.runtime` microbenchmark): hash 87 us with CPU tensor ops, `np.unique` 5 us, engram gather +
+IQ4_NL dequant 12 us from the page cache but 4.2 ms for 16 rows not yet cached, then the upload.
+
+- **NumPy hash.** `Qwen4NgramHash.rows` is now NumPy (29 us); the tensor version stays as
+  `rows_torch`. Bit-exact: unit test against the reference on segments with EOS breaks and
+  history, tiny replay "ngram rows ok", 35B single-token decode KLD unchanged to every digit
+  (systems 0.07557).
+- **Pinned upload.** The rows went to the GPU with a pageable copy, which blocks the host
+  until the queued GPU work has run. Now `pin_memory()` + `non_blocking` (the caching host
+  allocator reuses a pinned block only after its copy has completed). PLE 4.07 -> 2.70 ms per
+  token.
+- **Engram prewarm.** Loading the engram starts a background thread that reads the whole 11.5
+  GB file once, so the page cache holds it (reclaimable; WSL showed 12 GB buff/cache and 22 GB
+  still available afterwards). `EXL3_QWEN4_ENGRAM_PREWARM=0` skips it. PLE 0.94 ms per token,
+  host part 0.19 ms. Decode at 166 tokens: 43.8 tok/s with a cold page cache, 49-51 tok/s with
+  the prewarm (or a warm cache); 38.7 tok/s at 4k.
+
 ## Qwen4 Phase 3 decode, step 4: native sigmoid gated norm and fused HC kernels (`qwen4-ops-v1`): 2026-12-07
 
 Build `.runtime/gpu-tuning/qwen4-ops-v1`, SHA-256

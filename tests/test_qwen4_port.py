@@ -195,6 +195,16 @@ class NgramSourceTests(unittest.TestCase):
             self.assertEqual(self.q.resolve_ngram_source(str(td)), str(b))
             self.assertEqual(self.q.resolve_ngram_source(str(td), str(a)), str(a))
 
+    def test_numpy_ngram_hash_matches_torch_reference(self):
+        h = self.q.Qwen4NgramHash(vocab_size = 248320, ngram_size = 3, heads_per_ngram = 8,
+                                  base = 20000003, ple_layer_index = 0, seed = 1234, eos = 248044)
+        g = torch.Generator().manual_seed(7)
+        for b, s in ((1, 1), (1, 9), (3, 17)):
+            ids = torch.randint(0, 248320, (b, s), generator = g)
+            ids[ids % 5 == 0] = 248044                                   # EOS segment breaks
+            for hist in (None, torch.randint(0, 248320, (b, 2), generator = g)):
+                self.assertTrue(torch.equal(h.rows(ids, hist), h.rows_torch(ids, hist)))
+
     def test_default_is_model_shards_and_missing_source_raises(self):
         with tempfile.TemporaryDirectory() as td:
             self.assertIsNone(self.q.resolve_ngram_source(td))
