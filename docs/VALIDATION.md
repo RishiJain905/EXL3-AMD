@@ -34,6 +34,12 @@ reference logits, with the IQ4_NL engram and `EXL3_QWEN4_DETERMINISTIC=1`.
   - A spliced tensor was quantized with Hessians from p1's 3-bit upstream, so p2s approximates a direct conversion.
 - **Converter:** `convert_qwen4_exl3.py --expert-down-bits` now sets down_proj bits per layer.
 
+**Serving check with a 2.9k-token prefix** (`scripts/check_qwen4_serving.py`, p1-mtp-out, `serve -c 8192
+--mtp 2`, desktop holding 0.96 GB of VRAM). Nothing runtime-related has changed since Phase 6.
+- **Default `--gpu-memory-fraction 0.90`** (15.27 GB allocator limit): the 2,925-token prompt fails with `OutOfMemoryError`, with or without the prefix cache. After load the allocator holds 14.89 GB, and warmup already peaks at the limit, which leaves about 0.4 GB for prefill working memory. The monitor guard (`--max-gpu-memory-fraction 0.95`) also stopped one start during warmup.
+- **`--gpu-memory-fraction 0.95 --max-gpu-memory-fraction 0.98`:** all checks PASS. The second request reuses 2,816 cached tokens, and time to first token drops from 1.81 s to 0.19 s. Decode is 56-58 tok/s.
+- **Effect:** at defaults, p1 with MTP serves only short prompts. The lower-bit recipe, a quantized QSA cache, and a bounded QSA prefill are the fixes (long-context plan).
+
 ## Qwen4 Phase 6: memory fallbacks and serving: 2026-12-07
 
 Model `.runtime/qwen4-convert/p1-mtp-out`, RX 7800 XT (gfx1101), WSL ROCm 7.2, build
