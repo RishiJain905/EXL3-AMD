@@ -85,6 +85,32 @@ class ConvertRecipeTests(unittest.TestCase):
             self.assertEqual(self.conv.tensor_role(key), role, key)
         self.assertEqual(self.conv.layer_of("mtp.layers.0.mlp.experts.3.gate_proj"), 0)
 
+    def test_build_recipe_expert_down_bits_override(self):
+        import types
+
+        class Linear:
+            def __init__(self, key):
+                self.key, self.qmap, self.qbits_key, self.modules = key, "q", "bits", []
+                self.in_features_unpadded = self.out_features_unpadded = 4
+
+        fake = types.ModuleType("exllamav3.modules.linear")
+        fake.Linear = Linear
+        p = "model.language_model.layers.{}.mlp.experts.0.{}"
+        mods = [Linear(p.format(i, proj)) for i in range(2) for proj in ("gate_proj", "up_proj", "down_proj")]
+        model = types.SimpleNamespace(modules = mods, config = types.SimpleNamespace(num_hidden_layers = 2))
+        args = types.SimpleNamespace(expert_bits = "0-1:2", expert_down_bits = "0:3,1:4", mtp_expert_bits = 4,
+                                     shared_bits = 5, gdn_bits = 5, attn_bits = 5, hc_bits = 6, head_bits = 6)
+        with mock.patch.dict(sys.modules, {"exllamav3": types.ModuleType("exllamav3"),
+                                           "exllamav3.modules": types.ModuleType("exllamav3.modules"),
+                                           "exllamav3.modules.linear": fake}):
+            recipe, _ = self.conv.build_recipe(model, args)
+            self.assertEqual(recipe["tensors"][p.format(0, "gate_proj")], 2)
+            self.assertEqual(recipe["tensors"][p.format(0, "down_proj")], 3)
+            self.assertEqual(recipe["tensors"][p.format(1, "down_proj")], 4)
+            args.expert_down_bits = None
+            recipe, _ = self.conv.build_recipe(model, args)
+            self.assertEqual(recipe["tensors"][p.format(1, "down_proj")], 2)
+
     def test_layer_of(self):
         self.assertEqual(self.conv.layer_of("model.language_model.layers.31.mlp.experts.0.up_proj"), 31)
         self.assertIsNone(self.conv.layer_of("lm_head"))

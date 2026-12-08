@@ -10,7 +10,7 @@ compile) with what Qwen4 needs around it (docs/QWEN4-PORT-SCOPE.md, Phase 2):
 2. n-gram rows. The PLE reads its rows from `--ngram-source` (the engram GGUF on a local
    filesystem, as at runtime) instead of random BF16 shard reads from the source disk.
 3. Bit allocation. A recipe built from the module tree by tensor role: routed experts per
-   layer (`--expert-bits`, e.g. "0-39:3"), shared expert, GDN, QSA attention, hyper-connection
+   layer (`--expert-bits`, e.g. "0-39:3"; `--expert-down-bits` overrides down_proj), shared expert, GDN, QSA attention, hyper-connection
    projections, head. Uncovered or unknown tensors abort. `--dry-run` prints the recipe's
    bits per weight and storage without converting (bits cannot change on resume).
 4. After compile, a `qwen4_ngram_source.txt` sidecar in the output names the engram.
@@ -98,7 +98,9 @@ def build_recipe(model, args, mtp_model = None) -> tuple[dict, dict]:
     except routed experts, which take --mtp-expert-bits."""
     from exllamav3.modules.linear import Linear
 
-    expert_bits = parse_layer_bits(args.expert_bits, model.config.num_hidden_layers)
+    n_layers = model.config.num_hidden_layers
+    expert_bits = parse_layer_bits(args.expert_bits, n_layers)
+    down_bits = parse_layer_bits(args.expert_down_bits, n_layers) if args.expert_down_bits else expert_bits
     role_bits = dict(shared = args.shared_bits, gdn = args.gdn_bits, attn = args.attn_bits, hc = args.hc_bits)
     tensors, stats = {}, {}
     head_numel = 0
@@ -115,7 +117,11 @@ def build_recipe(model, args, mtp_model = None) -> tuple[dict, dict]:
             elif m.qbits_key == "bits":
                 role = tensor_role(m.key)
                 if role == "expert":
-                    bits = args.mtp_expert_bits if m.key.startswith("mtp.") else expert_bits[layer_of(m.key)]
+                    if m.key.startswith("mtp."):
+                        bits = args.mtp_expert_bits
+                    else:
+                        per_layer = down_bits if m.key.endswith(".down_proj") else expert_bits
+                        bits = per_layer[layer_of(m.key)]
                 else:
                     bits = role_bits[role]
                 tensors[m.key] = bits
@@ -158,6 +164,8 @@ def main() -> int:
     p.add_argument("--cal-cols", type = int, required = True)
     p.add_argument("--ngram-source", type = str, required = True, help = "engram GGUF (or a BF16-shard directory)")
     p.add_argument("--expert-bits", default = "0-39:3", help = "routed-expert bits per layer, e.g. 0-39:3")
+    p.add_argument("--expert-down-bits", default = None,
+                   help = "routed-expert down_proj bits per layer (same syntax); default: --expert-bits")
     p.add_argument("--shared-bits", type = int, default = 5)
     p.add_argument("--gdn-bits", type = int, default = 5)
     p.add_argument("--attn-bits", type = int, default = 5)
