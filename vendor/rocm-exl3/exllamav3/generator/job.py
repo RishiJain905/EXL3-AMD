@@ -16,6 +16,7 @@ from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache
 from ..util import profile_opt
+from .dspark_prefix import attach_dspark_stash, clear_dspark_state, restore_dspark_state
 
 # Convert list of strings to UTF32 format to pass by reference to partial matching function
 @lru_cache(100)
@@ -898,6 +899,15 @@ class Job:
                         self.recurrent_state = self.generator.cache.get_new_state()
                     self.last_recurrent_checkpoint_pos = replay_from or None
 
+            if self.generator.dflash_draft and self.generator.draft_model is not None:
+                if replay_from is not None:
+                    if stashed is not None and replay_from > 0:
+                        restore_dspark_state(self.generator.draft_model, stashed.get("dspark_state"), replay_from)
+                    else:
+                        clear_dspark_state(self.generator.draft_model)
+                elif hasattr(self.generator.draft_model, "_f_rnn"):
+                    self.generator.draft_model._f_rnn = None
+
             for seq in self.sequences:
                 p_page = seq.kv_position // PAGE_SIZE
                 seq.kv_position -= offset
@@ -1443,6 +1453,16 @@ class Job:
                     )
                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
 
+            if self.generator.dflash_draft and self.generator.draft_model is not None:
+                if stashed_recurrent_state is not None and cached_pages > 0:
+                    restore_dspark_state(
+                        self.generator.draft_model,
+                        stashed_recurrent_state.get("dspark_state"),
+                        cached_pages * PAGE_SIZE,
+                    )
+                else:
+                    clear_dspark_state(self.generator.draft_model)
+
             # Metrics
             self.cached_pages += cached_pages
             self.total_pages += allocated_pages
@@ -1502,6 +1522,15 @@ class Job:
         seq_pos = seq.kv_position
         if override_interval:
             return seq_pos % override_interval == 0
+        # Guarantee short-prompt multi-turn requests stash at least their first post-prompt
+        # completed page so Turn 2 hits prefix reuse instead of starting from 0.
+        if (
+            self.last_recurrent_checkpoint_pos is None
+            and seq.prefill_complete
+            and seq_pos > 0
+            and seq_pos % PAGE_SIZE == 0
+        ):
+            return True
         elif seq_pos >= prompt_len - self.generator.max_chunk_size * 2:
             return (seq_pos - self.cached_pages * PAGE_SIZE) % self.generator.recurrent_checkpoint_interval == 0
         else:
@@ -1514,7 +1543,9 @@ class Job:
         """
         seq = self.sequences[0]
 
-        if seq.kv_position == 0:
+        if seq.kv_position == 0 or self.recurrent_state is None:
+            return
+        if self.recurrent_state.position != seq.kv_position:
             return
 
         if self.is_checkpoint_boundary(interval) and \
@@ -1527,6 +1558,8 @@ class Job:
             page = seq.allocated_pages[last_page]
             assert page.kv_position == PAGE_SIZE
             cache.put(page.phash, self.recurrent_state)
+            if self.generator.dflash_draft and self.generator.draft_model is not None:
+                attach_dspark_stash(cache, page.phash, self.generator.draft_model, seq.kv_position)
 
             # Prevent setting the same checkpoint twice in a row if prefill ends on the first page of a chunk
             self.last_recurrent_checkpoint_pos = seq.kv_position

@@ -444,6 +444,97 @@ class CompatTests(unittest.TestCase):
         layer.forward(Tensor((2, 128)), {})
         self.assertEqual(len(layer.calls), 2)
 
+    def test_smallm_k8_requires_capability_mul1_dot_and_admits_rows_2_to_9(self):
+        from quantlab.methods.exl3.compat import smallm_supported
+        for bad in (1, 'yes', None):
+            with self.assertRaises(ValueError):
+                install(self.config, native_smallm=True, native_smallm_k8=bad)
+        layer = SimpleNamespace(K=8, mcg=False, mul1=True, in_features=128, out_features=256,
+                                _quantlab_smallm_codebooks=(0, 2), _quantlab_smallm_k8=True)
+        with patch.dict(os.environ, {'EXL3_SMALLM_WMMA': '0'}):
+            for rows in range(2, 10):
+                self.assertTrue(smallm_supported(layer, rows))
+            for rows in (None, 1, 10):
+                self.assertFalse(smallm_supported(layer, rows))
+            layer._quantlab_smallm_k8 = False
+            self.assertFalse(smallm_supported(layer, 6))
+            layer._quantlab_smallm_k8 = True
+            layer.mul1 = False
+            self.assertFalse(smallm_supported(layer, 6))
+            layer.mul1 = True
+            layer._quantlab_smallm_codebooks = (0,)
+            self.assertFalse(smallm_supported(layer, 6))
+            layer._quantlab_smallm_codebooks = (0, 2)
+            layer.K = 7
+            self.assertFalse(smallm_supported(layer, 6))
+            layer.K = 8
+        for wmma in ('1', '2'):
+            with patch.dict(os.environ, {'EXL3_SMALLM_WMMA': wmma}):
+                self.assertFalse(smallm_supported(layer, 6))
+        install(self.config, native_smallm=True, native_smallm_max_rows=9,
+                native_smallm_codebooks=(0, 2), native_smallm_k8=True)
+        for rows in range(2, 10):
+            for kernel in ('0', '1', '2'):
+                with patch.dict(os.environ, {'EXL3_SMALLM_WMMA': kernel}):
+                    lin = self.supported_layer(8)
+                    lin.mul1 = True
+                    lin.forward(Tensor((1, rows, 128)), {}, 'float')
+                    self.assertEqual(len(lin.calls), 1 if kernel == '0' else rows)
+        lin = self.supported_layer(8)
+        lin.mul1 = False
+        lin.forward(Tensor((1, 6, 128)), {})
+        self.assertEqual(len(lin.calls), 6)
+        # Reinstall without native_smallm_k8 must reset the capability.
+        install(self.config, native_smallm=True, native_smallm_max_rows=9,
+                native_smallm_codebooks=(0, 2))
+        lin = self.supported_layer(8)
+        lin.mul1 = True
+        lin.forward(Tensor((1, 6, 128)), {})
+        self.assertEqual(len(lin.calls), 6)
+
+    def test_packed_mid_and_prefill_admit_k8_mul1_only_with_capability(self):
+        fake_torch = ModuleType('torch')
+        fake_torch.float32 = 'float'
+        fake_torch.half = 'half'
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            install(self.config, native_smallm=True, native_smallm_max_rows=9,
+                    native_smallm_codebooks=(0, 2), native_packed_mid=True,
+                    native_packed_prefill=True, native_smallm_k8=True)
+            for rows in (10, 16, 49, 64):
+                layer = self.supported_layer(8)
+                layer.mul1 = True
+                params = {'marker': object()}
+                result = layer.forward(Tensor((1, rows, 128)), params, 'float')
+                self.assertEqual(result.shape, (1, rows, 256))
+                self.assertEqual(len(layer.calls), 1)
+                self.assertIs(layer.calls[0][1], params)
+                self.assertEqual(layer._quantlab_packed_mid_calls, 1)
+            for rows, dtype in ((65, 'half'), (128, 'half'), (128, 'float'),
+                                (256, 'float'), (512, 'float')):
+                layer = self.supported_layer(8)
+                layer.mul1, layer.default_out_dtype = True, 'half'
+                calls = []
+                layer.bc = SimpleNamespace(run_alloc=lambda *args: calls.append(args) or 'native')
+                x = Tensor((1, rows, 128))
+                self.assertEqual(layer.forward(x, {}, dtype), 'native')
+                self.assertEqual(calls, [(x, 256, dtype == 'float')])
+                self.assertEqual(layer._quantlab_packed_prefill_calls, 1)
+            for rows, bits, mul1, dtype in ((49, 8, False, 'float'), (49, 7, True, 'float'),
+                                            (256, 8, True, 'half'), (256, 8, False, 'float')):
+                layer = self.supported_layer(bits)
+                layer.mul1, layer.default_out_dtype = mul1, dtype
+                layer.forward(Tensor((1, rows, 128)), {}, dtype)
+                self.assertTrue(layer.calls[-1][1]['reconstruct'])
+            # Without native_smallm_k8, K=8 must fall back to reconstruct for mid & prefill.
+            install(self.config, native_smallm=True, native_smallm_max_rows=9,
+                    native_smallm_codebooks=(0, 2), native_packed_mid=True,
+                    native_packed_prefill=True, native_smallm_k8=False)
+            for rows in (49, 256):
+                layer = self.supported_layer(8)
+                layer.mul1, layer.default_out_dtype = True, 'float'
+                layer.forward(Tensor((1, rows, 128)), {}, 'float')
+                self.assertTrue(layer.calls[-1][1]['reconstruct'])
+
 
 if __name__ == "__main__":
     unittest.main()

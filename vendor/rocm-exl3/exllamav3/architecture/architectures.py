@@ -24,6 +24,7 @@ from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
 from .hy_v3 import HyV3Model
 from .hyperclovax import HyperClovaxModel
+from .inkling2_loop import Inkling2LoopModel
 from .iquestcoder import IQuestCoderModel
 from .laguna import LagunaModel
 from .lfm2_moe import Lfm2MoeModel
@@ -48,6 +49,7 @@ from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
 from .qwen3_vl_moe import Qwen3VLMoeModel
+from .qwen4 import Qwen4MoeModel
 from .seedoss import SeedOssModel
 from .smollm3 import SmolLM3Model
 from .solar_open_moe import SolarOpenMoeModel
@@ -88,6 +90,7 @@ ARCHITECTURES = {
         HCXVisionV2Model,
         HyV3Model,
         HyperClovaxModel,
+        Inkling2LoopModel,
         IQuestCoderModel,
         LagunaModel,
         Lfm2MoeModel,
@@ -115,6 +118,7 @@ ARCHITECTURES = {
         Qwen3NextModel,
         Qwen3VLModel,
         Qwen3VLMoeModel,
+        Qwen4MoeModel,
         SeedOssModel,
         SmolLM3Model,
         SolarOpenMoeModel,

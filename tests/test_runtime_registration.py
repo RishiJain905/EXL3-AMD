@@ -149,6 +149,26 @@ class RegistrationTests(unittest.TestCase):
             self._assert_rejects([str(tmp / "missing.toml"), "--output",
                                   str(tmp / "out.toml")], tmp / "out.toml")
 
+    def test_architecture_builds_carried_and_validated(self):
+        extra = "\n".join([
+            "",
+            "[runtime.architectures.'Qwen4MoeForConditionalGeneration']",
+            "extension_dir = '.runtime/qwen4/lib'",
+            f"extension_sha256 = '{'cd' * 32}'",
+            "",
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            source, output = Path(d) / "local.toml", Path(d) / "installation.toml"
+            source.write_text(_source_text() + extra, encoding="utf-8")
+            installed = self._register(source, output)
+            arch = installed["runtime"]["architectures"]["Qwen4MoeForConditionalGeneration"]
+            self.assertEqual(arch, {"extension_dir": ".runtime/qwen4/lib", "extension_sha256": "cd" * 32})
+            self.assertEqual(installed["runtime"]["extension_sha256"], VALID_SHA)
+        with tempfile.TemporaryDirectory() as d:
+            source, output = Path(d) / "local.toml", Path(d) / "installation.toml"
+            source.write_text(_source_text() + extra.replace("cd" * 32, "zz"), encoding="utf-8")
+            self._assert_rejects([str(source), "--output", str(output)], output)
+
     def test_invalid_row_count_rejects(self):
         for rows in ("2", "4", "6", "10", "'5'"):
             with self.subTest(rows=rows):

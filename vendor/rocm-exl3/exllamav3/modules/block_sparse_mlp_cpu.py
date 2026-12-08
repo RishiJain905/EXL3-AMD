@@ -1,6 +1,8 @@
 from __future__ import annotations
+from collections import Counter
 from typing_extensions import override
 import os
+import re
 import torch
 from ..ext import exllamav3_ext as ext
 
@@ -67,6 +69,9 @@ def run_pending_swap_sweeps(infer_params):
     # the ring is drained and the worker idle by construction.
     for d in sorted({m.device.index for m in reg if m.device is not None}):
         torch.cuda.synchronize(d)
+    for h in {m.cpu_host for m in reg}:
+        if hasattr(h, "quiesce"):
+            h.quiesce()
     if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
         for h in {m.cpu_host for m in reg}:
             assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
@@ -83,12 +88,185 @@ def run_pending_swap_sweeps(infer_params):
         print(f" -- expert swap sweep: {total} swaps", flush = True)
 
 
+_LAYER_KEY_RE_NAMED = re.compile(r"^(.*\blayers\.)(\d+)(\..+)$")
+_LAYER_KEY_RE_ANY = re.compile(r"^(.*\.)(\d+)(\..+)$")
+
+
+def _parse_layer_key(key: str):
+    """Split a layer-scoped module key like 'model.llm.layers.12.mlp' into
+    (prefix, layer_idx, suffix). Returns None if no numeric layer segment exists."""
+    m = _LAYER_KEY_RE_NAMED.match(key) or _LAYER_KEY_RE_ANY.match(key)
+    if m is None:
+        return None
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def _stc_header_entry(stc, tensor_key: str):
+    tmap = getattr(stc, "tensor_file_map", None)
+    if not tmap or tensor_key not in tmap:
+        return None
+    headers = getattr(stc, "file_headers", None)
+    if headers is not None:
+        hdr = headers.get(tmap[tensor_key])
+        if hdr is not None:
+            return hdr.get(tensor_key)
+    return None
+
+
+def _stc_tensor_bytes(stc, tensor_key: str) -> int:
+    entry = _stc_header_entry(stc, tensor_key)
+    if entry is not None:
+        offs = entry.get("data_offsets")
+        if offs and len(offs) == 2:
+            return int(offs[1]) - int(offs[0])
+    get_size = getattr(stc, "get_tensor_size", None)
+    if callable(get_size):
+        return int(get_size(tensor_key, optional = True))
+    return 0
+
+
+def select_cpu_offload_layers(
+    config,
+    sample_key: str,
+    expert_rel_groups: list[list[str]],
+    budget: int,
+    order_mode: str | None = None,
+):
+    """
+    Choose which `budget` eligible MoE layers to offload whole-layer to CPU using safetensors
+    header metadata only (zero weight data loaded).
+
+    When `order_mode == "auto"` (default) and `config.layer_map` has non-uniform per-layer visit
+    counts (e.g. looped architectures where some layers execute 1x and core layers execute 3x),
+    layers are ranked by `(visit_count ASC, -expert_bytes ASC, -layer_idx ASC)` so 1x-visited,
+    highest-VRAM layers offload first. Standard uniform models return None to preserve existing
+    sequential load order verbatim.
+
+    Diagnostic override: `EXL3_MOE_CPU_OFFLOAD_ORDER=sequential|auto|priority`.
+    """
+    if budget <= 0 or not expert_rel_groups or not all(expert_rel_groups):
+        return None
+    mode = (order_mode if order_mode is not None
+            else os.environ.get("EXL3_MOE_CPU_OFFLOAD_ORDER", "auto")).strip().lower()
+    if mode in ("sequential", "seq", "0", "off"):
+        return None
+
+    layer_map = getattr(config, "layer_map", None)
+    visit_counts = Counter(int(i) for i in layer_map) if layer_map else None
+    non_uniform = visit_counts is not None and len(set(visit_counts.values())) > 1
+    if mode not in ("priority", "visit") and not non_uniform:
+        return None
+
+    parsed = _parse_layer_key(sample_key)
+    if parsed is None:
+        return None
+    prefix, _, suffix = parsed
+
+    if visit_counts is not None:
+        cand_indices = sorted(visit_counts.keys())
+    else:
+        n_layers = int(getattr(config, "num_hidden_layers", 0) or 0)
+        cand_indices = list(range(n_layers)) if n_layers > 0 else []
+    if not cand_indices:
+        return None
+
+    stc = getattr(config, "stc", None)
+    tmap = getattr(stc, "tensor_file_map", None)
+    if stc is None or not tmap:
+        return None
+
+    eligible = []
+    for idx in cand_indices:
+        cand_key = f"{prefix}{idx}{suffix}"
+        ok = True
+        for rels in expert_rel_groups:
+            probe = cand_key + rels[0]
+            if (probe + ".trellis") not in tmap or (probe + ".mul1") not in tmap:
+                ok = False
+                break
+            entry = _stc_header_entry(stc, probe + ".trellis")
+            if entry is not None:
+                shp = entry.get("shape")
+                if shp and shp[-1] // 16 > 8:
+                    ok = False
+                    break
+            has_bias = [(cand_key + r + ".bias") in tmap for r in rels]
+            if any(has_bias) and not all(has_bias):
+                ok = False
+                break
+        if not ok:
+            continue
+
+        expert_bytes = 0
+        for rels in expert_rel_groups:
+            for r in rels:
+                base = cand_key + r
+                expert_bytes += _stc_tensor_bytes(stc, base + ".trellis")
+                expert_bytes += _stc_tensor_bytes(stc, base + ".suh")
+                expert_bytes += _stc_tensor_bytes(stc, base + ".svh")
+                if (base + ".bias") in tmap:
+                    expert_bytes += _stc_tensor_bytes(stc, base + ".bias")
+
+        eligible.append(dict(
+            key = cand_key,
+            layer_idx = idx,
+            visits = visit_counts[idx] if visit_counts is not None else 1,
+            expert_bytes = expert_bytes,
+        ))
+
+    if not eligible:
+        return None
+
+    eligible.sort(key = lambda c: (c["visits"], -c["expert_bytes"], -c["layer_idx"]))
+    return eligible[:budget]
+
+
 class BlockSparseMLP_CPU:
 
     def _cpu_init_state(self):
         self.cpu_offload = False
         self.cpu_split_first = None   # split offload: first CPU-resident (tail) expert index
         self._split_map = None        # dynamic placement: router id -> physical slot
+
+    def _get_cpu_offload_targets(self, ip, comp: str, budget: int):
+        """Precompute and cache the prioritized target layer key set for `comp`, or None to
+        keep greedy sequential load order."""
+        if comp != "text":
+            return None
+        mode = os.environ.get("EXL3_MOE_CPU_OFFLOAD_ORDER", "auto").strip().lower()
+        cache = getattr(ip, "moe_cpu_offload_targets", None)
+        if cache is None:
+            cache = {}
+            ip.moe_cpu_offload_targets = cache
+        ckey = (comp, int(budget), mode)
+        if ckey in cache:
+            return cache[ckey]
+
+        proj_lists = ([self.gates] if self.gated else []) + [self.ups, self.downs]
+        if not all(ls and all(l.key.startswith(self.key) for l in ls) for ls in proj_lists):
+            cache[ckey] = None
+            return None
+        rel_groups = [[l.key[len(self.key):] for l in ls] for ls in proj_lists]
+        chosen = select_cpu_offload_layers(
+            self.config, self.key, rel_groups, int(budget), order_mode = mode
+        )
+        if chosen is None:
+            cache[ckey] = None
+            return None
+
+        targets = frozenset(c["key"] for c in chosen)
+        cache[ckey] = targets
+        saved_gib = sum(c["expert_bytes"] for c in chosen) / (1024 ** 3)
+        total_visits = sum(c["visits"] for c in chosen)
+        print(
+            f" -- CPU MoE offload priority ({comp}, {len(chosen)} layers, "
+            f"~{saved_gib:.2f} GiB, {total_visits} visits): "
+            + ", ".join(
+                f"L{c['layer_idx']}({c['visits']}x,{c['expert_bytes'] / (1024 ** 2):.0f}MiB)"
+                for c in chosen
+            )
+        )
+        return targets
 
     def cpu_maybe_offload_load(self, device, **kwargs) -> bool:
         """Whole-layer offload claim: when the budget allows and the layer is eligible,
@@ -108,8 +286,13 @@ class BlockSparseMLP_CPU:
             ip.moe_cpu_offload_assigned.get(comp, 0) < budget and
             device is not None and torch.device(device).type == "cuda" and
             (self.num_local_experts is None or self.num_local_experts == self.num_experts) and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2")
+            ((self.activation_fn in ("silu", "gelu", "swiglu_oai") or
+              (self.activation_fn == "swiglu_softcap" and hasattr(ext, "silu_softcap_mul")))
+             if self.gated else self.activation_fn == "relu2")
         ):
+            targets = self._get_cpu_offload_targets(ip, comp, budget)
+            if targets is not None and self.key not in targets:
+                return False
             if self.load_cpu_offload(device, **kwargs):
                 ip.moe_cpu_offload_assigned[comp] = ip.moe_cpu_offload_assigned.get(comp, 0) + 1
                 return True
@@ -138,7 +321,9 @@ class BlockSparseMLP_CPU:
             self.cpu_split_first is None and
             device is not None and torch.device(device).type == "cuda" and
             self.num_local_experts == self.num_experts and self.routing_first is None and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2")
+            ((self.activation_fn in ("silu", "gelu", "swiglu_oai") or
+              (self.activation_fn == "swiglu_softcap" and hasattr(ext, "silu_softcap_mul")))
+             if self.gated else self.activation_fn == "relu2")
         ):
             if self.load_cpu_split(device, split_k, **kwargs):
                 ip.moe_cpu_split_assigned = getattr(ip, "moe_cpu_split_assigned", 0) + 1
@@ -202,6 +387,11 @@ class BlockSparseMLP_CPU:
             comp = getattr(self, "cpu_component", "text")
             if isinstance(asn, dict) and asn.get(comp, 0) > 0:
                 asn[comp] -= 1
+                if asn[comp] == 0:
+                    tcache = getattr(self.config.infer_params, "moe_cpu_offload_targets", None)
+                    if isinstance(tcache, dict):
+                        for k in [k for k in tcache if k[0] == comp]:
+                            del tcache[k]
         self.cpu_offload = False
 
     def cpu_split_submit(self, y, bsz, selected_experts, routing_weights):
@@ -232,8 +422,8 @@ class BlockSparseMLP_CPU:
             return None, self.cpu_host.submit_issue(
                 self.cpu_layer_idx, y, sel_cpu, routing_weights)
         sel_cpu = self._split_translate(selected_experts)
-        return self.cpu_host.submit_prefill(
-            self.cpu_layer_idx, y, sel_cpu, routing_weights), None
+        return self.cpu_host.submit_prefill_split(
+            self.cpu_layer_idx, y, sel_cpu, routing_weights)
 
     def _split_translate(self, selected_experts):
         """Copy-path selection translate: dynamic placement runs the map kernel (hit counts,
@@ -401,11 +591,12 @@ class BlockSparseMLP_CPU:
             [l.key for l in self.gates] if self.gated else [],
             [l.key for l in self.ups],
             [l.key for l in self.downs],
-            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}[self.activation_fn],
+            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn],
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
             proj_dims = dict(g = gd, u = ud, d = dd),
             aux = aux,
+            act_up_limit = float(getattr(self, "act_up_limit", 0.0) or 0.0),
         )
         self.cpu_offload = True
         print(f" -- CPU-offloaded experts (worker): {self.key}")
@@ -529,11 +720,12 @@ class BlockSparseMLP_CPU:
             [l.key for l in self.gates[first:]] if self.gated else [],
             [l.key for l in self.ups[first:]],
             [l.key for l in self.downs[first:]],
-            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3}[self.activation_fn],
+            {"silu": 0, "gelu": 1, "relu2": 2, "swiglu_oai": 3, "swiglu_softcap": 4}[self.activation_fn],
             float(self.act_limit or 0.0),
             hi, ho, self.num_experts_per_tok,
             proj_dims = dict(g = gd, u = ud, d = dd),
             aux = aux,
+            act_up_limit = float(getattr(self, "act_up_limit", 0.0) or 0.0),
         )
 
         # Shrink to the GPU slice. The tail Linears leave the module tree entirely (never

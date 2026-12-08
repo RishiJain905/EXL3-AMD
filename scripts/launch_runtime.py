@@ -78,6 +78,37 @@ def local_path(value):
     return path if path.is_absolute() else ROOT / path
 
 
+def select_extension(runtime, model_dir):
+    """Per-architecture native build. An installation may name, under
+    [runtime.architectures."<architecture>"], an extension_dir and extension_sha256 that replace
+    the default build when the model's config.json lists that architecture (e.g. a build with a
+    model's own kernels, while every other model keeps the registered default). Returns the
+    matched architecture, or None. Raises ValueError on an invalid override."""
+    overrides = runtime.get('architectures')
+    if not overrides:
+        return None
+    if not isinstance(overrides, dict):
+        raise ValueError('[runtime.architectures] must be a table')
+    try:
+        archs = json.loads((Path(str(model_dir)) / 'config.json').read_text(encoding='utf-8')).get('architectures') or []
+    except (OSError, ValueError):
+        return None
+    for arch in archs:
+        override = overrides.get(arch)
+        if override is None:
+            continue
+        if not isinstance(override, dict) or not all(
+                isinstance(override.get(key), str) and override[key] for key in ('extension_dir', 'extension_sha256')):
+            raise ValueError(f'[runtime.architectures."{arch}"] needs extension_dir and extension_sha256 strings')
+        digest = override['extension_sha256']
+        if len(digest) != 64 or any(c not in '0123456789abcdefABCDEF' for c in digest):
+            raise ValueError(f'[runtime.architectures."{arch}"] extension_sha256 must be 64 hex characters')
+        runtime['extension_dir'] = override['extension_dir']
+        runtime['extension_sha256'] = digest
+        return arch
+    return None
+
+
 @contextmanager
 def lease(path, run):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +135,13 @@ def runtime_environment(runtime):
     env.update(LD_PRELOAD=runtime['hsa_preload'], ROCM_PATH=sdk, ROCM_HOME=sdk,
                HIP_PATH=sdk, EXL3_BACKEND='rocm', PYTORCH_ROCM_ARCH=runtime['gpu_arch'],
                GPU_ARCHS=runtime['gpu_arch'], MAX_JOBS='2', PYTHONUTF8='1', PYTHONUNBUFFERED='1',
-               HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+               HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
+               # Persist Triton autotune winners (FLA GDN, paged attention) so
+               # later processes skip re-benchmarking. See docs/COLD-START.md.
+               TRITON_CACHE_AUTOTUNING='1')
+    # Reduce HIP caching-allocator fragmentation (~470 MiB saved at 256K ctx on
+    # 16 GiB RDNA3) while preserving explicit caller overrides.
+    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
     env['PATH'] = str(Path(runtime['python']).parent) + ':' + sdk + '/bin:' + sdk + '/llvm/bin:' + env.get('PATH','')
     env.pop('PYTHONPATH', None)
     if runtime.get('server_deps'):
@@ -241,8 +278,8 @@ def parser():
     p.add_argument('-c', '--ctx-size', '--context', dest='context', type=int, default=4096)
     p.add_argument('--mtp', '--spec-draft-n-max', dest='mtp', type=int, choices=range(0, 9), default=None,
                    help='Draft tokens per verification; 0 disables MTP')
-    p.add_argument('--spec-type', choices=('none','draft-mtp'), default=None,
-                   help='Integrated MTP drafting; no separate draft model required')
+    p.add_argument('--spec-type', choices=('none','draft-mtp','draft-dspark'), default=None,
+                   help='Integrated MTP or DSpark drafting; no separate draft model required')
     p.add_argument('--mtp-dtype', choices=('fp16','bf16'), default='fp16',
                    help='Dense MTP projections: BF16 preserves original weights; requires off decode fusions')
     p.add_argument('--verify-attention', choices=('default','rowwise'), default='default',
@@ -265,6 +302,8 @@ def parser():
                    help='Automatically use validated tiled packed prefill; disable for diagnostics')
     p.add_argument('--mlp-pair', action=argparse.BooleanOptionalAction, default=None,
                    help='Automatically pair eligible MLP gate/up projections; disable for diagnostics')
+    p.add_argument('--narrow-gemm', action=argparse.BooleanOptionalAction, default=None,
+                   help='Automatically use the verified narrow dense GEMM for decode-sized FP16/BF16 projections; disable for diagnostics')
     p.add_argument('--smallm-mlp-warps', type=int, choices=(4,8,16), help='Experimental packed MLP split-K scheduling override')
     p.add_argument('--head-warps', type=int, choices=(1,4,8,16), help='Experimental wide-projection split-K override')
     p.add_argument('--cache-mtp', choices=('off','fc','attention','mlp','all'), default='off',
@@ -290,6 +329,10 @@ def parser():
                    help='serve: reasoning_content splitting; none keeps raw text')
     p.add_argument('--prefix-cache', choices=('off', 'on'), default='off',
                    help='serve: reuse matching prompt prefixes and recurrent checkpoints')
+    p.add_argument('--warmup', choices=('on', 'off'), default='on',
+                   help='serve: compile and tune first-use GPU kernels before ready (default on); off is a diagnostic override')
+    p.add_argument('--spec-sampling', choices=('on', 'off'), default='on',
+                   help='serve: speculative sampling for MTP drafts at temperature > 0 (default on); off is a diagnostic override')
     p.add_argument('--chat-template-file', type=Path, default=None, help='serve: local trusted Jinja template override')
     p.add_argument('--jinja', action='store_true', help='serve: accepted; rendering is always Jinja via Transformers')
     p.add_argument('--temp', '--temperature', dest='temperature', type=float, default=0.0, help='serve: sampling default in [0,2]')
@@ -305,6 +348,8 @@ def parser():
     p.add_argument('-ncmoe', '--n-cpu-moe', dest='n_cpu_moe', type=int, default=0,
                    help='Keep routed experts of the first N MoE layers on CPU')
     p.add_argument('-cmoe', '--cpu-moe', nargs='?', const='all', choices=('off', 'all'), default='off', help='Offload every MoE layer to CPU')
+    p.add_argument('--moe-cpu-split', dest='moe_cpu_split', type=int, default=0,
+                   help='Offload tail K routed experts per MoE layer to CPU (overlapped with GPU experts)')
     p.add_argument('--moe-cpu-threads', type=int, default=None, help='CPU MoE worker threads, 1-256')
     p.add_argument('--output', type=Path, help='New private run directory; never overwritten')
     p.add_argument('--telemetry-gpu', type=str, default=None,
@@ -337,7 +382,7 @@ def main():
         serve_defaults = dict(reasoning='auto', reasoning_format='auto', chat_template_file=None,
                               jinja=False, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
                               repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0,
-                              seed=None, prefix_cache='off')
+                              seed=None, prefix_cache='off', warmup='on', spec_sampling='on')
         for name, default in serve_defaults.items():
             if getattr(args, name) != default:
                 p.error('--' + name.replace('_', '-') + ' applies only to serve mode')
@@ -355,10 +400,10 @@ def main():
         p.error('--context-speed-task canonical requires context-speed mode')
     if args.spec_type == 'none' and args.mtp:
         p.error('--spec-type none conflicts with a positive draft count')
-    if args.spec_type == 'draft-mtp' and args.mtp == 0:
-        p.error('--spec-type draft-mtp conflicts with zero draft tokens')
+    if args.spec_type in ('draft-mtp', 'draft-dspark') and args.mtp == 0:
+        p.error(f'--spec-type {args.spec_type} conflicts with zero draft tokens')
     if args.mtp is None:
-        args.mtp = 2 if args.spec_type == 'draft-mtp' else 0
+        args.mtp = 3 if args.spec_type == 'draft-dspark' else (2 if args.spec_type == 'draft-mtp' else 0)
     if args.mtp_dtype == 'bf16' and (not args.mtp or args.decode_fusions != 'off'
             or args.native_attention or args.draft_step_graph or args.cache_mtp != 'off'):
         p.error('BF16 MTP requires MTP, off decode fusions, and no native attention/draft graph/projection cache')
@@ -429,7 +474,8 @@ def main():
                       repetition_penalty=args.repetition_penalty != 1.0,
                       presence_penalty=args.presence_penalty != 0.0,
                       frequency_penalty=args.frequency_penalty != 0.0, seed=args.seed is not None,
-                      prefix_cache=args.prefix_cache != 'off')
+                      prefix_cache=args.prefix_cache != 'off', warmup=args.warmup != 'on',
+                      spec_sampling=args.spec_sampling != 'on')
     if args.mode != 'serve' and any(serve_only.values()):
         used = sorted(k for k, v in serve_only.items() if v)
         p.error('Options apply only to serve mode: ' + ', '.join('--' + u.replace('_', '-') for u in used))
@@ -455,8 +501,12 @@ def main():
         p.error('--prefill-chunk must be a multiple of 256 in [256,8192]')
     if args.n_cpu_moe < 0 or args.n_cpu_moe > 1024:
         p.error('--n-cpu-moe must be in [0,1024]')
+    if args.moe_cpu_split < 0 or args.moe_cpu_split > 1024:
+        p.error('--moe-cpu-split must be in [0,1024]')
     if args.cpu_moe == 'all' and args.n_cpu_moe:
         p.error('--cpu-moe all conflicts with --n-cpu-moe')
+    if args.moe_cpu_split and (args.n_cpu_moe or args.cpu_moe == 'all'):
+        p.error('--moe-cpu-split conflicts with --n-cpu-moe / --cpu-moe')
     if args.moe_cpu_threads is not None and not 1 <= args.moe_cpu_threads <= 256:
         p.error('--moe-cpu-threads must be in [1,256]')
     if args.chat_template_file is not None:
@@ -497,6 +547,12 @@ def main():
         runtime['candidate'] = model if model.startswith('/') or (len(model) > 1 and model[1] == ':') else args.model.resolve()
     elif is_installation or 'candidate' not in runtime:
         p.error('Requires -m MODEL_DIRECTORY with model-free runtime metadata')
+    try:
+        extension_arch = select_extension(runtime, runtime['candidate'])
+    except ValueError as error:
+        p.error(f'Invalid runtime metadata {config_path}: {error}')
+    if extension_arch:
+        print(f'Native build for {extension_arch}: {runtime["extension_dir"]}', file=sys.stderr)
     for key in ('python','sdk','torch_lib','hsa_preload','source_dir','extension_dir','candidate'):
         runtime[key] = linux_path(runtime[key])
     if args.mode == 'serve':
@@ -530,13 +586,15 @@ def main():
         argv += ['--image', linux_path(path.resolve())]
     if args.n_cpu_moe: argv += ['--n-cpu-moe', str(args.n_cpu_moe)]
     if args.cpu_moe != 'off': argv += ['--cpu-moe', args.cpu_moe]
+    if args.moe_cpu_split: argv += ['--moe-cpu-split', str(args.moe_cpu_split)]
     if args.moe_cpu_threads is not None: argv += ['--moe-cpu-threads', str(args.moe_cpu_threads)]
     if args.mode == 'serve':
         argv += ['--host', args.host, '--port', str(args.port), '--request-timeout', str(args.request_timeout)]
         if args.alias:
             argv += ['--alias', args.alias]
         argv += ['--reasoning', args.reasoning, '--reasoning-format', args.reasoning_format,
-                 '--prefix-cache', args.prefix_cache]
+                 '--prefix-cache', args.prefix_cache, '--warmup', args.warmup,
+                 '--spec-sampling', args.spec_sampling]
         if args.chat_template_file is not None:
             argv += ['--chat-template-file', linux_path(args.chat_template_file.resolve())]
         if args.jinja: argv += ['--jinja']
@@ -557,7 +615,7 @@ def main():
     if args.warps: argv += ['--gemv-splitk-warps',str(args.warps)]
     if args.packed_mid is True: argv += ['--packed-mid']
     elif args.packed_mid is False: argv += ['--no-packed-mid']
-    for option in ('packed_prefill', 'mlp_pair'):
+    for option in ('packed_prefill', 'mlp_pair', 'narrow_gemm'):
         value = getattr(args, option)
         if value is not None:
             argv.append('--' + ('' if value else 'no-') + option.replace('_', '-'))
@@ -570,6 +628,7 @@ def main():
     if args.cache_policy is not None:
         argv += ['--cache-policy', linux_path(args.cache_policy.resolve())]
     argv += ['--attention-profile',args.attention_profile]
+    argv += ['--prefill-staging',args.prefill_staging]
     if args.cache_mtp != 'off': argv += ['--cache-mtp',args.cache_mtp]
     if args.draft_step_graph: argv += ['--draft-step-graph']
     if args.native_attention: argv += ['--native-attention']

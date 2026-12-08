@@ -59,3 +59,11 @@ python run.py --help
 - CPU tests and dependency skips do not establish GPU correctness. Native or inference changes require relevant ROCm hardware validation when available.
 - State which checks passed, which were skipped or unavailable, and why. Do not infer broad model or GPU compatibility from one successful configuration.
 - Report the outcome, changed files, validation results, and remaining limitations clearly.
+
+## Session continuity and quota limits
+
+- Do not automatically switch models (for yourself or swarm workers) when a model's quota runs low unless the user explicitly asks to switch models.
+- Trigger the handoff early enough that concurrent workers cannot drain the pool to 0% before the handoff finishes: at **≤ 15% remaining in an active swarm** (or **≤ 6% remaining single-agent**), stop starting new work and delegate writing the handoff to a **`gemini-4-hydrogen-xhigh`** worker (`swarm{action:"add", name:"handoff", model:"gemini-4-hydrogen-xhigh", fork:"coordinator"}` with `[QUOTA_HANDOFF_AGENT]` in its brief; outside a swarm, invoke a subagent or write directly), then pause cleanly before reaching 1% until the user pings after limits reset.
+- Save every structured handoff inside `documentations/gemini/` with a date-and-timestamped filename (`documentations/gemini/YYYY-MM-DD_HH-MM-SS_<topic>-handoff.md`, e.g. `documentations/gemini/2026-11-30_10-15-00_inkling2-opt-v3-handoff.md`) so multiple handoffs stay ordered and easy to pick after limits reset.
+- Include in the handoff: completed work and changed files, verified results and benchmark numbers so far, active swarm or background-job state, and exact next steps/commands so work can resume directly from the handoff without re-discovery.
+- Enforced automatically via the reusable `quota-handoff-guard` lifecycle hook (`PreInvocation` + `PostToolUse` in `.agents/hooks.json` and global Antigravity plugin `~/.gemini/config/plugins/quota-handoff-guard/`): shares observed `[quota]` state across all agents in the workspace, immediately hard-pauses non-handoff swarm workers with zero extra LLM calls at `≤ 15%` (allowing at most ONE 1-line wakeup ping to `@coordinator` if the coordinator was asleep), triggers the `gemini-4-hydrogen-xhigh` handoff, and hard-terminates further turns once the handoff file is saved in `documentations/gemini/`.

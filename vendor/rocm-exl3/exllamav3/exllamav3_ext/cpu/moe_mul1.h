@@ -38,8 +38,9 @@ struct MoeCpuLayer
     int num_experts;
     int hidden_size;      // k of gate/up, n of down (unpadded handling is the caller's problem)
     int interm_size;      // n of gate/up, k of down
-    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai
-    float act_limit;      // swiglu_oai clamp
+    int activation;       // 0 = silu, 1 = gelu, 2 = relu2 (gateless), 3 = swiglu_oai, 4 = swiglu_softcap
+    float act_limit;      // swiglu_oai clamp or swiglu_softcap gate_cap
+    float act_up_limit;   // swiglu_softcap up_cap
 };
 
 // Register a layer: per-expert tensor lists (CPU, contiguous). Returns a handle.
@@ -59,7 +60,8 @@ int64_t exl3_moe_cpu_make_layer
     const std::vector<at::Tensor>& down_bias,
     int64_t activation,
     double act_limit,
-    int64_t swizzled        // caller repacked trellis tensors band-contiguous (K8 exempt)
+    int64_t swizzled,       // caller repacked trellis tensors band-contiguous (K8 exempt)
+    double act_up_limit = 0.0
 );
 
 void exl3_moe_cpu_free_layer(int64_t handle);

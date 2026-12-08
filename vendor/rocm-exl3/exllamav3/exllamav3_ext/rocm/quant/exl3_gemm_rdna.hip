@@ -394,7 +394,8 @@ int exl3_gemm_gr
                     max_candidate_sms,
                     1,
                     max_candidate_sms,
-                    candidate_shape_idx
+                    candidate_shape_idx,
+                    (size_t) EXL3_RDNA_SMEM(candidate_shape_idx)
                 });
             }
             TORCH_CHECK(!candidates.empty(), "exl3_gemm autotune: no compatible kernel shapes");
@@ -726,7 +727,8 @@ int exl3_mgemm_gr
                     max_candidate_sms,
                     bszm,
                     total_sms,
-                    candidate_shape_idx
+                    candidate_shape_idx,
+                    (size_t) EXL3_RDNA_SMEM(candidate_shape_idx)
                 });
             }
             TORCH_CHECK(!candidates.empty(), "exl3_mgemm autotune: no compatible kernel shapes");

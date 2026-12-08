@@ -474,6 +474,17 @@ void rms_norm_res_in
 }
 
 
+// gated_rms_norm_act / BC_GatedRMSNorm(gate_act=1): sigmoid gate available
+extern "C" int quantlab_exl3_gated_norm_act_abi() { return 1; }
+
+// Gate activation of gated_rms_norm: 0 = silu (default), 1 = sigmoid (Qwen4 GatedDeltaNet)
+__device__ __forceinline__ float _gate_act(float g, int act)
+{
+    if (act == 1) return __fdividef(1.0f, 1.0f + __expf(-g));
+    return _silu(g);
+}
+
+
 template <int num_threads, typename output_t, typename weight_t, typename gate_t>
 __global__ __launch_bounds__(num_threads)
 void gated_rms_norm_kernel
@@ -487,7 +498,8 @@ void gated_rms_norm_kernel
     const int dim,
     float constant_bias,
     const int w_groups,         // weight spans w_groups rows, cycled by row index (Mamba2 group norm)
-    const bool gate_first       // apply silu(g) before the norm instead of after (Mamba2 style)
+    const bool gate_first,      // apply silu(g) before the norm instead of after (Mamba2 style)
+    const int gate_act          // 0: silu(g) (default), 1: sigmoid(g) (Qwen4 GatedDeltaNet)
 )
 {
     constexpr bool output_fp32 = std::is_same_v<output_t, float>;
@@ -514,10 +526,10 @@ void gated_rms_norm_kernel
             float4 g4;
             if constexpr (gate_fp32)   read_float4   (g4, ((const float4*)    (g + row * dim)) + column);
             else                       read_bfloat164(g4, ((const bfloat164*) (g + row * dim)) + column);
-            x4.x *= _silu(g4.x);
-            x4.y *= _silu(g4.y);
-            x4.z *= _silu(g4.z);
-            x4.w *= _silu(g4.w);
+            x4.x *= _gate_act(g4.x, gate_act);
+            x4.y *= _gate_act(g4.y, gate_act);
+            x4.z *= _gate_act(g4.z, gate_act);
+            x4.w *= _gate_act(g4.w, gate_act);
         }
         sum = sum_sq4(sum, x4);
     }
@@ -549,10 +561,10 @@ void gated_rms_norm_kernel
 
         if (gate_first)
         {
-            x4.x *= _silu(g4.x);
-            x4.y *= _silu(g4.y);
-            x4.z *= _silu(g4.z);
-            x4.w *= _silu(g4.w);
+            x4.x *= _gate_act(g4.x, gate_act);
+            x4.y *= _gate_act(g4.y, gate_act);
+            x4.z *= _gate_act(g4.z, gate_act);
+            x4.w *= _gate_act(g4.w, gate_act);
 
             apply4(x4, w4, rmf);
         }
@@ -560,10 +572,10 @@ void gated_rms_norm_kernel
         {
             apply4(x4, w4, rmf);
 
-            x4.x *= _silu(g4.x);
-            x4.y *= _silu(g4.y);
-            x4.z *= _silu(g4.z);
-            x4.w *= _silu(g4.w);
+            x4.x *= _gate_act(g4.x, gate_act);
+            x4.y *= _gate_act(g4.y, gate_act);
+            x4.z *= _gate_act(g4.z, gate_act);
+            x4.w *= _gate_act(g4.w, gate_act);
         }
 
         if constexpr (output_fp16) write_half4(x4, ((half4*) (y + row * dim)) + column);
@@ -589,7 +601,8 @@ void gated_rms_norm_gr
     float constant_bias,
     Graph* graph,
     int w_groups,
-    bool gate_first
+    bool gate_first,
+    int gate_act
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -606,6 +619,7 @@ void gated_rms_norm_gr
                     "gated_rms_norm: w must have w_groups * dim elements");
     }
     TORCH_CHECK_SHAPES_FULL(x, g);
+    TORCH_CHECK(gate_act == 0 || gate_act == 1, "gated_rms_norm: gate_act must be 0 (silu) or 1 (sigmoid)");
 
     int rows = 1;
     for (int i = 0; i < x.dim() - 1; ++i) rows *= x.size(i);
@@ -635,7 +649,8 @@ void gated_rms_norm_gr
             dim,                                                                                \
             constant_bias,                                                                      \
             w_groups,                                                                           \
-            gate_first                                                                          \
+            gate_first,                                                                         \
+            gate_act                                                                            \
         );
 
     //      x_type_____________  w_type_____________  y_type_______  g_type_____________  small  num_threads
@@ -671,8 +686,9 @@ void gated_rms_norm
     float epsilon,
     float constant_bias,
     int w_groups,
-    bool gate_first
+    bool gate_first,
+    int gate_act
 )
 {
-    gated_rms_norm_gr(x, w, y, g, epsilon, constant_bias, nullptr, w_groups, gate_first);
+    gated_rms_norm_gr(x, w, y, g, epsilon, constant_bias, nullptr, w_groups, gate_first, gate_act);
 }

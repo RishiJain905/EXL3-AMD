@@ -165,7 +165,8 @@ void exl3_moe
     const bool down_mul1,
 
     const float act_limit,
-    const int num_active
+    const int num_active,
+    const float act_up_limit
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
@@ -313,6 +314,7 @@ void exl3_moe
         (void*) &max_tokens_per_expert,
         (void*) &num_groups,
         (void*) &act_limit,
+        (void*) &act_up_limit,
         (void*) &act_function,
         (void*) &K_gate,
         (void*) &K_up,
@@ -326,7 +328,7 @@ void exl3_moe
         grid_dim,
         block_dim,
         kernelArgs,
-        SMEM_MAX,
+        exl3_rdna_smem_budget(device),
         stream
     );
 

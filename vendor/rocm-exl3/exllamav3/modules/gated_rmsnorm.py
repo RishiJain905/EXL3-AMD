@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -7,6 +8,12 @@ from ..model.config import Config
 from . import Module
 from ..ext import exllamav3_ext as ext
 from ..model.model_tp_alloc import TPAllocation
+
+# Output-gate activations. The native kernel, its BC wrapper (used inside the fused GDN decode
+# paths) and the FLA path implement silu only; any other activation runs the torch path, and
+# `bc` stays None so callers cannot hand a silu kernel to a sigmoid-gated layer.
+_GATE_ACTIVATIONS = {"silu": F.silu, "sigmoid": torch.sigmoid}
+
 
 class GatedRMSNorm(Module):
 
@@ -20,9 +27,11 @@ class GatedRMSNorm(Module):
         constant_bias: float = 0.0,
         groups: int = 1,
         gate_first: bool = False,
+        activation: str = "silu",
     ):
         super().__init__(config, key, None)
         assert qmap is None, "No quant scheme for RMSNorm"
+        assert activation in _GATE_ACTIVATIONS, f"Unsupported gate activation: {activation}"
         self.module_name = "RMSNorm"
 
         self.weight = None
@@ -34,7 +43,41 @@ class GatedRMSNorm(Module):
         # row selected per group, and the gate applied before the norm: y = norm(x * silu(g)) * w
         self.groups = groups
         self.gate_first = gate_first
+        self.activation = activation
         self.bc = None
+
+    @property
+    def native_gate(self) -> bool:
+        """True when the native kernel / BC wrapper implement this norm: always for the silu gate;
+        for the sigmoid gate when the verified binary exports quantlab_exl3_gated_norm_act_abi
+        (the capability probe sets EXL3_GATED_NORM_ACT=1). EXL3_GATED_NORM_SIGMOID_NATIVE=0 keeps
+        the sigmoid gate on the PyTorch path (diagnostic override)."""
+        if self.activation == "silu":
+            return True
+        return (self.activation == "sigmoid"
+                and os.environ.get("EXL3_GATED_NORM_ACT") == "1"
+                and os.environ.get("EXL3_GATED_NORM_SIGMOID_NATIVE", "1") != "0"
+                and hasattr(ext, "gated_rms_norm_act"))
+
+    def _make_bc(self):
+        if not self.native_gate:
+            return None
+        if self.activation == "silu":
+            return ext.BC_GatedRMSNorm(
+                self.weight,
+                self.rms_norm_eps,
+                self.constant_bias,
+                self.groups,
+                self.gate_first,
+            )
+        return ext.BC_GatedRMSNorm(
+            self.weight,
+            self.rms_norm_eps,
+            self.constant_bias,
+            self.groups,
+            self.gate_first,
+            gate_act = 1,
+        )
 
     @override
     def optimizer_targets(self):
@@ -46,14 +89,7 @@ class GatedRMSNorm(Module):
         weight = self.config.stc.get_tensor(f"{self.key}.weight", self.device, allow_bf16 = True)
         self._numel = weight.numel()
         self.weight = nn.Parameter(weight, requires_grad = False)
-
-        self.bc = ext.BC_GatedRMSNorm(
-            self.weight,
-            self.rms_norm_eps,
-            self.constant_bias,
-            self.groups,
-            self.gate_first,
-        )
+        self.bc = self._make_bc()
 
     @override
     def unload(self):
@@ -74,6 +110,8 @@ class GatedRMSNorm(Module):
         out_dtype: torch.dtype | None = None,
         gate: torch.Tensor = None,
     ) -> torch.Tensor:
+        if not self.native_gate:
+            raise NotImplementedError(f"GatedRMSNorm FLA path supports a silu gate only, not {self.activation}")
         from fla.modules.fused_norm_gate import rms_norm_gated
         x = rms_norm_gated(
             x = x,
@@ -94,8 +132,9 @@ class GatedRMSNorm(Module):
         gate: torch.Tensor = None,
     ) -> torch.Tensor:
         input_dtype = x.dtype
+        act = _GATE_ACTIVATIONS[self.activation]
         if self.gate_first:
-            hidden_states = x.to(torch.float32) * F.silu(gate.to(torch.float32))
+            hidden_states = x.to(torch.float32) * act(gate.to(torch.float32))
             variance = hidden_states.pow(2).mean(-1, keepdim = True)
             hidden_states = hidden_states * torch.rsqrt(variance + self.rms_norm_eps)
             w = self.weight.view(self.groups, -1) if self.groups > 1 else self.weight
@@ -105,7 +144,7 @@ class GatedRMSNorm(Module):
             variance = hidden_states.pow(2).mean(-1, keepdim=True)
             hidden_states = hidden_states * torch.rsqrt(variance + self.rms_norm_eps)
             hidden_states = self.weight * hidden_states.to(input_dtype)
-            hidden_states = hidden_states * F.silu(gate.to(torch.float32))
+            hidden_states = hidden_states * act(gate.to(torch.float32))
         x = hidden_states.to(out_dtype or self.out_dtype)
         return x
 
@@ -121,8 +160,14 @@ class GatedRMSNorm(Module):
         out_dtype: torch.dtype | None = None,
         gate: torch.Tensor = None,
     ) -> torch.Tensor:
+        if not self.native_gate:
+            return self.forward_torch(x, params, out_dtype, gate = gate)
         y = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-        ext.gated_rms_norm(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups, self.gate_first)
+        if self.activation == "silu":
+            ext.gated_rms_norm(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups, self.gate_first)
+        else:
+            ext.gated_rms_norm_act(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups,
+                                   self.gate_first, 1)
         return y
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
@@ -147,6 +192,7 @@ class GatedRMSNorm(Module):
                 "constant_bias": self.constant_bias,
                 "groups": self.groups,
                 "gate_first": self.gate_first,
+                "activation": self.activation,
             },
             "weight": producer.send(self.weight),
             "device": self.device,
@@ -165,8 +211,7 @@ class GatedRMSNorm(Module):
         module.weight = nn.Parameter(w)
         # load() builds the BC alongside the weight; the TP import must too, or graphed consumers
         # (BC_GatedDeltaNetSplit holds norm.bc) get a null pointer
-        module.bc = ext.BC_GatedRMSNorm(module.weight, module.rms_norm_eps, module.constant_bias,
-                                        module.groups, module.gate_first)
+        module.bc = module._make_bc()
         torch.cuda.synchronize()
         return module
 
@@ -189,7 +234,6 @@ class GatedRMSNorm(Module):
             # module.groups to the local group count
             w = w[first : last]
         module.weight = nn.Parameter(w.to(module.device).contiguous())
-        module.bc = ext.BC_GatedRMSNorm(module.weight, module.rms_norm_eps, module.constant_bias,
-                                        module.groups, module.gate_first)
+        module.bc = module._make_bc()
 
         return module

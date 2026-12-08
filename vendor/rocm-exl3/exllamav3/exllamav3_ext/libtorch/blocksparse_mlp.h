@@ -59,10 +59,12 @@ struct BC_BlockSparseMLP
     bool act_gelu;
     bool act_silu_oai;
     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
+    bool act_silu_softcap; // Inkling2 softcapped swiglu (gate_cap=act_limit, up_cap=act_up_limit)
     bool gated;         // derived: false when the gates vector is empty
     std::shared_ptr<BC_GatedMLP> shared_experts;
     std::shared_ptr<BC_LinearFP16> shared_gate;
     float act_limit;
+    float act_up_limit;
     std::vector<std::shared_ptr<BC_LinearEXL3>> gates;
     std::vector<std::shared_ptr<BC_LinearEXL3>> ups;
     std::vector<std::shared_ptr<BC_LinearEXL3>> downs;
@@ -158,7 +160,9 @@ struct BC_BlockSparseMLP
         c10::optional<at::Tensor> _down_bias_ptrs,
         c10::optional<at::Tensor> _y_pad,
         c10::optional<at::Tensor> _out_trim,
-        bool _act_relu2 = false
+        bool _act_relu2 = false,
+        bool _act_silu_softcap = false,
+        float _act_up_limit = 0.0f
     );
 
     void run_bszN_gr

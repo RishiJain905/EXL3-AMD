@@ -14,6 +14,9 @@ verified native build supports them. No kernel-selection flag is needed.
 Tiled prefill and paired MLP kernels are also automatic with a matching
 verified build. Their [shape policy](PREFILL-MLP-FUSION.md) keeps dense fallback
 where it is faster. `--no-packed-prefill` and `--no-mlp-pair` are diagnostic overrides.
+Decode-sized dense GEMMs (GatedDeltaNet `in_proj_a`/`in_proj_b` and the BF16 MTP
+draft projections) use the verified narrow GEMM automatically; `--no-narrow-gemm`
+restores BLAS for diagnosis. [Measurements](DECODE-PROFILING.md).
 Verified repacked-head ABI 3 also selects the supported compressed vocabulary
 head automatically. It preserves FP16 or FP32 logits and their intermediate
 rounding, shares the view with MTP when the head is shared, and falls back
@@ -82,11 +85,25 @@ accept `store`.
 
 Thinking models emit `<think>...</think>` before their answer. The server splits that block into `reasoning_content`, separate from `content`, for both SSE deltas and non-streaming messages; tool-enabled turns buffer both channels the same way. Tool-looking text inside reasoning is never parsed as a call. No reasoning is invented: without markers the response is plain content.
 
-`--reasoning on|off|auto` (default `auto`) forces or respects the template's thinking switch; `--reasoning-format none` keeps raw text instead of splitting. Per-request `chat_template_kwargs: {"enable_thinking": true|false}` overrides the default; only `enable_thinking` is accepted. Assistant `reasoning_content` history is passed to the native template on subsequent turns. `/v1/completions` is always raw. Generation budgets must leave room for reasoning: `max_tokens` counts reasoning plus visible tokens.
+`--reasoning on|off|auto` (default `auto`) forces or respects the template's thinking switch; `--reasoning-format none` keeps raw text instead of splitting. Per-request `chat_template_kwargs: {"enable_thinking": true|false}` overrides the default. `reasoning_effort` (top level, OpenAI's name, or in `chat_template_kwargs`) is passed to templates that take it: Qwen4 accepts `xhigh`, `high`, `low` and `off`. The server only checks that it is a short lowercase word and that the two places agree; a value the template rejects (Qwen4: `medium`) returns 400. An effort other than `off` turns thinking on and `off` turns it off, unless `enable_thinking` is also sent. No other template keys are accepted. Assistant `reasoning_content` history is passed to the native template on subsequent turns. `/v1/completions` is always raw. Generation budgets must leave room for reasoning: `max_tokens` counts reasoning plus visible tokens.
 
 ## Sampling
 
 Greedy decoding is the default (`temperature: 0`, `top_p: 1`, `n: 1`). Serve flags set defaults and requests may override `temperature` [0,2], `top_p` (0,1], `top_k` [0,1000], `min_p` [0,1), `repetition_penalty` (0,2], `presence_penalty`/`frequency_penalty` [-2,2], and `seed` [0,2⁶³). Non-greedy requests use the vendored ComboSampler; `temperature: 0` or `top_k: 1` stays on the greedy path. `--batch-greedy` rejects stochastic sampling and penalties, including request overrides. Seeded sampling with MTP and penalties passed a dense Qwen-family GPU smoke test; broader sampling quality and determinism across devices or versions remain unvalidated.
+
+### Speculative sampling with MTP
+
+With `--mtp`, sampled requests (temperature > 0) use speculative sampling: the
+MTP draft samples its tokens from its own top-K proposal instead of taking the
+argmax, and verification accepts each draft with probability
+min(1, p/q) and resamples a rejection from the residual max(0, p − q). Output
+tokens follow exactly the same distribution as non-speculative sampling with the
+same settings; only draft acceptance changes. Greedy requests are unchanged and
+bit-identical. Requests with repetition, presence or frequency penalties keep
+the previous exact-match verification, which is equally exact but accepts less.
+It is on by default; `--spec-sampling off` is a diagnostic
+override. `/health` reports `spec_sampling` round counters. Details,
+distribution tests and measurements: [SPECULATIVE-SAMPLING.md](SPECULATIVE-SAMPLING.md).
 
 ## Backend controls
 
@@ -98,6 +115,30 @@ and output remain FP32. Other shapes and FP16 outputs keep the BLAS path.
 The default is `auto`, selecting WMMA with a hash-verified extension exporting
 prefill GEMM ABI 1 and BLAS otherwise. This is separate from `--smallm-kernel`, which controls
 packed decode projections.
+
+## Startup warm-up
+
+Before reporting `ready=1`, serve compiles and loads the GPU kernels that
+requests will need, so the first request runs at steady-state speed and no
+Triton compile stalls a request later as occupied context grows. It runs a few
+short throwaway generations (full prefill chunk, Triton row buckets, MTP
+decode), then compiles every paged-attention variant reachable up to the
+configured context without executing it. No pages, recurrent checkpoints or
+sampler state survive into serving. Details and measurements are in
+[COLD-START.md](COLD-START.md).
+
+Warm-up is on by default. `--warmup off` is a diagnostic override that
+restores the previous lazy behavior. A fully cached warm-up takes a few
+seconds; the first launch after a new extension, Triton or context/cache
+configuration compiles the new variants once (about 100 s for MiMo 9B at 131K
+Q6) and later launches reuse the Triton disk cache.
+
+The console prints `stage=warmup start=1 ...` and
+`stage=warmup done=1 seconds=... attention_variants=... specializations=...`.
+Any Triton specialization first used after ready prints
+`stage=jit after_ready=1 kernel=<name> request=<n>` and increments
+`jit_after_ready` in `/health` and `shutdown.json`. With warm-up on it should
+stay 0; a nonzero value identifies a path warm-up does not cover.
 
 ## Prefix reuse
 

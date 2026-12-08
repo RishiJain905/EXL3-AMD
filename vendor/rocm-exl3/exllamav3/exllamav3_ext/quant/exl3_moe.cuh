@@ -42,6 +42,7 @@ void exl3_moe
     const bool down_mul1,
 
     const float act_limit,
-    const int num_active
+    const int num_active,
+    const float act_up_limit = 0.0f
 );
 

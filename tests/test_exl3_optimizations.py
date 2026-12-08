@@ -82,6 +82,65 @@ class NativeOptionsTests(unittest.TestCase):
                         configure_native('unused', **{name: value})
                 library.assert_not_called()
 
+    def test_fused_sigmoid_gate_only_on_binaries_with_the_reduction_fix(self):
+        import os
+        def version(): return 1
+        fixed = SimpleNamespace(quantlab_exl3_sigmoid_proj_reduce_abi=version)
+        with patch('ctypes.CDLL', return_value=fixed), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(configure_native('fixed.so', native_smallm=True)['sigmoid_proj_reduce_abi'], 1)
+            self.assertEqual(os.environ['EXL3_FUSED_SIGMOID_GATE'], '1')
+        with patch('ctypes.CDLL', return_value=object()), \
+                patch.dict(os.environ, {'EXL3_FUSED_SIGMOID_GATE': '1'}, clear=True):
+            self.assertIsNone(configure_native('legacy.so', native_smallm=True)['sigmoid_proj_reduce_abi'])
+            self.assertEqual(os.environ['EXL3_FUSED_SIGMOID_GATE'], '0')
+        def bad(): return 2
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_sigmoid_proj_reduce_abi=bad)):
+            with self.assertRaisesRegex(ValueError, 'sigmoid_proj_reduce ABI'):
+                configure_native('unknown.so', native_smallm=True)
+
+    def test_qwen4_native_capabilities_follow_the_binary(self):
+        import os
+        def version(): return 1
+        for symbol, env in (('gated_norm_act_abi', 'EXL3_GATED_NORM_ACT'), ('qwen4_hc_abi', 'EXL3_QWEN4_HC_NATIVE'),
+                            ('moe_routing_softmax_abi', 'EXL3_MOE_ROUTING_SOFTMAX')):
+            library = SimpleNamespace(**{'quantlab_exl3_' + symbol: version})
+            with patch('ctypes.CDLL', return_value=library), patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(configure_native('new.so', native_smallm=True)[symbol], 1)
+                self.assertEqual(os.environ[env], '1')
+            with patch('ctypes.CDLL', return_value=object()), patch.dict(os.environ, {env: '1'}, clear=True):
+                self.assertIsNone(configure_native('legacy.so', native_smallm=True)[symbol])
+                self.assertEqual(os.environ[env], '0')
+            def bad(): return 3
+            with patch('ctypes.CDLL', return_value=SimpleNamespace(**{'quantlab_exl3_' + symbol: bad})):
+                with self.assertRaisesRegex(ValueError, 'Unsupported'):
+                    configure_native('unknown.so', native_smallm=True)
+
+    def test_narrow_gemm_is_automatic_with_diagnostic_override(self):
+        import os
+        def version(): return 1
+        library = SimpleNamespace(quantlab_exl3_narrow_gemm_abi=version)
+        for native_smallm in (False, True):
+            for requested, enabled in ((None, native_smallm), (True, True), (False, False)):
+                with patch('ctypes.CDLL', return_value=library), patch.dict(os.environ, {}, clear=True):
+                    result = configure_native('verified.so', native_smallm=native_smallm, narrow_gemm=requested)
+                    self.assertIs(result['narrow_gemm'], enabled)
+                    self.assertEqual(result['narrow_gemm_abi'], 1 if enabled else None)
+                    self.assertEqual(os.environ['EXL3_NARROW_GEMM'], '1' if enabled else '0')
+        with patch('ctypes.CDLL', return_value=object()), patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(configure_native('legacy.so', native_smallm=True)['narrow_gemm'])
+            self.assertEqual(os.environ['EXL3_NARROW_GEMM'], '0')
+            with self.assertRaisesRegex(ValueError, 'narrow_gemm requires'):
+                configure_native('legacy.so', narrow_gemm=True)
+        def bad(): return 2
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_narrow_gemm_abi=bad)):
+            with self.assertRaisesRegex(ValueError, 'Unsupported narrow_gemm ABI'):
+                configure_native('unknown.so', native_smallm=True)
+            self.assertFalse(configure_native('unknown.so', native_smallm=True, narrow_gemm=False)['narrow_gemm'])
+        with patch('ctypes.CDLL') as library:
+            with self.assertRaises(ValueError):
+                configure_native('unused', narrow_gemm='yes')
+            library.assert_not_called()
+
     def test_mlp_pair_preserves_explicit_wmma_diagnostic(self):
         import os
         def version(): return 1
@@ -209,6 +268,26 @@ class NativeOptionsTests(unittest.TestCase):
         with patch('ctypes.CDLL', return_value=object()):
             self.assertIsNone(configure_native('old.so', native_smallm=True)['smallm_highbit_abi'])
 
+    def test_smallm_k8_capability_auto_detects_abi1_and_fails_closed(self):
+        def version_ok(): return 1
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_smallm_k8_abi=version_ok)):
+            result = configure_native('new.so', native_smallm=True)
+            self.assertIs(result['smallm_k8'], True)
+            self.assertEqual(result['smallm_k8_abi'], 1)
+        with patch('ctypes.CDLL', return_value=object()):
+            result = configure_native('old.so', native_smallm=True)
+            self.assertIs(result['smallm_k8'], False)
+            self.assertIsNone(result['smallm_k8_abi'])
+        with patch('ctypes.CDLL') as library:
+            result = configure_native('unused', native_smallm=False)
+            self.assertIs(result['smallm_k8'], False)
+            self.assertIsNone(result['smallm_k8_abi'])
+            library.assert_not_called()
+        def version_bad(): return 2
+        with patch('ctypes.CDLL', return_value=SimpleNamespace(quantlab_exl3_smallm_k8_abi=version_bad)):
+            with self.assertRaisesRegex(ValueError, 'K8 ABI'):
+                configure_native('unknown.so', native_smallm=True)
+
     def test_defaults_do_not_require_new_binary(self):
         with patch('ctypes.CDLL') as library, patch.dict('os.environ',{},clear=True):
             result = configure_native('unused')
@@ -232,6 +311,45 @@ class NativeOptionsTests(unittest.TestCase):
             for kwargs in ({'smallm_kernel':'unknown'},{'head_warps':3}):
                 with self.assertRaises(ValueError):configure_native('unused',**kwargs)
             library.assert_not_called()
+
+    def test_inkling2_opt_v2_and_v3_abi_probes(self):
+        v2_keys = (
+            'grouped_moe_abi',
+            'inkling2_msg_gate_fast_abi',
+            'inkling2_macro_fusions_abi',
+            'inkling2_dspark_ops_abi',
+        )
+        v3_keys = (
+            'grouped_moe_v3_abi',
+            'grouped_moe_decode_v4_abi',
+            'turbo4_kv_abi',
+            'inkling2_qkv_v3_abi',
+            'inkling2_attn_wmma_abi',
+            'inkling2_decode_runner_abi',
+            'inkling2_dspark_v3_abi',
+        )
+        all_keys = v2_keys + v3_keys
+        v3_lib = SimpleNamespace(**{'quantlab_exl3_' + k: (lambda: 1) for k in all_keys})
+        with patch('ctypes.CDLL', return_value=v3_lib), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v3.so', native_smallm=True)
+            for k in all_keys:
+                self.assertEqual(result[k], 1)
+        v2_lib = SimpleNamespace(**{'quantlab_exl3_' + k: (lambda: 1) for k in v2_keys})
+        with patch('ctypes.CDLL', return_value=v2_lib), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v2.so', native_smallm=True)
+            for k in v2_keys:
+                self.assertEqual(result[k], 1)
+            for k in v3_keys:
+                self.assertIsNone(result[k])
+        with patch('ctypes.CDLL', return_value=object()), patch.dict('os.environ', {}, clear=True):
+            result = configure_native('v1.so', native_smallm=True)
+            for k in all_keys:
+                self.assertIsNone(result[k])
+        for bad_key in ('grouped_moe_abi', 'inkling2_decode_runner_abi', 'turbo4_kv_abi'):
+            bad_lib = SimpleNamespace(**{'quantlab_exl3_' + bad_key: lambda: 2})
+            with patch('ctypes.CDLL', return_value=bad_lib):
+                with self.assertRaisesRegex(ValueError, bad_key):
+                    configure_native('bad.so', native_smallm=True)
 
 
 class EligibilityTests(unittest.TestCase):

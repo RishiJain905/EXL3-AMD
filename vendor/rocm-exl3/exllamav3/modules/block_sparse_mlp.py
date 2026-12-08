@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing_extensions import override
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
 # Score activations for the nogroup routing kernels (must match routing.cu)
 ROUTING_ACT_SIGMOID = 0
 ROUTING_ACT_SQRTSP = 1
+ROUTING_ACT_SOFTMAX = 2
 
 def _esb_h(cfg):
     """fp16 selection-bias copy for the CUDA top-k kernels, built lazily (load may be
@@ -344,6 +346,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         out_dtype: torch.dtype = None,
         activation_fn: str = "silu",
         act_limit: float = 0.0,
+        act_up_limit: float = 0.0,
         interm_dtype: torch.dtype = None,
         interm_div: float = 1.0,
         router_type: str = "std",
@@ -369,10 +372,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        fused_shared_gate: bool = True,
     ):
         super().__init__(config, key, None)
 
+        # fused_shared_gate=False keeps the sigmoid shared-expert gate out of the fused
+        # add_sigmoid_gate_proj kernel (and so out of the BC graphs that call it), using the
+        # separate gate projection + add_sigmoid_gate instead. On gfx1101 the fused kernel's
+        # block reduction is wrong in builds without the lane-0 fix (docs/QWEN4-PORT-SCOPE.md);
+        # Qwen4 opts in only when the native probe finds a fixed build.
+        self.fused_shared_gate = fused_shared_gate
+        # Opt-in: let the fused routed decode handle a std (softmax top-k) router; set by Qwen4
+        self.softmax_routed_decode = False
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div
         self.router_type = router_type
@@ -391,6 +403,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.hidden_size = hidden_size
         self.router_type = router_type
         self.act_limit = act_limit
+        self.act_up_limit = act_up_limit
         self.alt_residual_channel = alt_residual_channel
 
         self.routing_first = routing_first
@@ -556,6 +569,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 case "swiglu_oai":
                     self.activation_fn_call = ext.silu_oai_mul
                     self.activation_fn_idx = 3
+                case "swiglu_softcap":
+                    if hasattr(ext, "silu_softcap_mul"):
+                        self.activation_fn_call = lambda g, u, a, lim: ext.silu_softcap_mul(
+                            g, u, a, lim, self.act_up_limit
+                        )
+                    else:
+                        def _softcap_fallback(g, u, a, lim):
+                            gf, uf = g.float(), u.float()
+                            sig = torch.sigmoid(gf)
+                            if lim > 0.0:
+                                gf = lim * torch.tanh(gf / lim)
+                            if self.act_up_limit > 0.0:
+                                uf = self.act_up_limit * torch.tanh(uf / self.act_up_limit)
+                            a.copy_((gf * sig * uf).to(a.dtype))
+                        self.activation_fn_call = _softcap_fallback
+                    self.activation_fn_idx = 3
                 case "relu2":
                     self.activation_fn_call = ext.relu2_mul
                     self.activation_fn_idx = 2
@@ -576,6 +605,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         self.is_quantized = False
         self.support_fused = False
+        self.support_grouped_moe = False
         self.support_quant_paths = False
         self.multi_gate = None
         self.multi_up = None
@@ -656,9 +686,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # activations other than silu/gelu (or gateless relu2), or trimmed (padded) down
         # projections; configurations with any of those run every batch size through the dense
         # per-expert path, which handles all of them (gpt-oss)
+        has_softcap = hasattr(ext, "silu_softcap_mul")
         self.support_quant_paths = (
             self.is_quantized and
-            (self.activation_fn in ("silu", "gelu") if self.gated else self.activation_fn == "relu2") and
+            ((self.activation_fn in ("silu", "gelu") or (self.activation_fn == "swiglu_softcap" and has_softcap))
+             if self.gated else self.activation_fn == "relu2") and
             all(l.inner.bias is None for l in self.gates + self.ups + self.downs) and
             all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs)
         )
@@ -672,7 +704,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             return all(has) or not any(has)
         self.support_bc_bsz1 = (
             self.is_quantized and
-            (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2") and
+            ((self.activation_fn in ("silu", "gelu", "swiglu_oai") or (self.activation_fn == "swiglu_softcap" and has_softcap))
+             if self.gated else self.activation_fn == "relu2") and
             _uniform_bias(self.gates) and _uniform_bias(self.ups) and _uniform_bias(self.downs) and
             self.shared_experts is None and
             not self.config.infer_params.no_reconstruct
@@ -696,6 +729,31 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.support_fused = (
                 cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
                 self.support_quant_paths
+            )
+
+            # Non-cooperative RDNA3 grouped MoE (prefill WMMA + small-M deduplicated decode):
+            # supports cb=0 (K=2..4) and cb=1,2 (K=2..6,8) independently per projection,
+            # aligned 128-multiple dims, FP16 intermediates, and all fused activations.
+            def _grouped_k_cb_ok(ml):
+                if ml is None:
+                    return False
+                if ml.mcg and ml.mul1:
+                    return False
+                if ml.mul1 or ml.mcg:
+                    return (2 <= ml.K <= 6) or ml.K == 8
+                return 2 <= ml.K <= 4
+
+            self.support_grouped_moe = (
+                self.support_quant_paths and
+                self.hidden_size % 128 == 0 and
+                self.intermediate_size == self.intermediate_size_padded and
+                self.intermediate_size % 128 == 0 and
+                self.ups[0].in_features == self.hidden_size and
+                self.downs[0].out_features == self.hidden_size and
+                self.interm_dtype in (None, torch.half) and
+                (not self.gated or _grouped_k_cb_ok(self.multi_gate)) and
+                _grouped_k_cb_ok(self.multi_up) and
+                _grouped_k_cb_ok(self.multi_down)
             )
 
         # Temp buffers for graph, dq and fused-bsz1 paths
@@ -773,6 +831,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 and self.shared_experts.bc is not None
                 and self.shared_experts_post_norm is None   # TODO: embed post_norm in BC
                 and not self.alt_residual_channel  # TODO: allow residual channel switching in BC (Gemma4)
+                and (self.fused_shared_gate or not self.shared_gate)
             ):
                 self.bc_sh_exp = True
                 sh_exp_bc = self.shared_experts.bc
@@ -870,6 +929,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 y_pad,
                 cfg.out_trim,
                 act_relu2 = self.activation_fn == "relu2",
+                **({"act_silu_softcap": True, "act_up_limit": self.act_up_limit}
+                   if self.activation_fn == "swiglu_softcap" else {}),
             )
 
             # Larger buffers for fused path, if supported
@@ -881,6 +942,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     temp_intermediate_g = g_tensor_cache.get(device, (C, TEMP_ROWS_FUSED, I), torch.half, "moe2_temp_intermediate_g"),
                     temp_intermediate_u = g_tensor_cache.get(device, (C, TEMP_ROWS_FUSED, I), torch.half, "moe2_temp_intermediate_u"),
                 )
+                self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
+            elif self.support_grouped_moe:
                 self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
 
 
@@ -964,6 +1027,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.cpu_unload()
         self.bc = None
         self.fused_mode_buffers = None
+        self.support_grouped_moe = False
         if self.multi_gate is not None:
             self.multi_gate.unload()
             self.multi_gate = None
@@ -1004,70 +1068,262 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are handled
         # by the mgemm kernel's position-preserving mask at num_tokens > 1 (out-of-range picks
         # inactive in place, so the grouped reduction's slot runs stay intact). Shared experts
-        # are supported at any bsz via BC_GatedMLP's own multi-row graph (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN
+        # are supported at any bsz via BC_GatedMLP's own multi-row graph (see mlp.py).
+        # On non-cooperative RDNA/WSL backends, exl3_mgemv_rdna handles num_tokens > 1 with
+        # range filtering (min_index >= 0) via position-preserving masking up to bszm <= 128.
+        # Keep EXL3_ROCM_SHARDED_MGEMV=0 as a diagnostic override to fall back to exl3_moe/fused.
+        use_mgemm_fn = getattr(self.config.infer_params, "use_mgemm", None)
+        noncoop = callable(use_mgemm_fn) and not use_mgemm_fn(bsz, self.num_local_experts)
+        has_expert_range = self.routing_first is not None and self.num_local_experts < self.num_experts
+        sharded_mgemv_ok = (
+            os.environ.get("EXL3_ROCM_SHARDED_MGEMV", "1") != "0"
+            and os.environ.get("EXL3_MGEMV", "1") != "0"
+            and bsz * self.num_experts_per_tok <= 128
+        )
+        noncoop_sharded_multi = noncoop and bsz > 1 and has_expert_range and not sharded_mgemv_ok
+        bszn_eligible = self.bc is not None and bsz <= MAX_BSZN and not noncoop_sharded_multi
 
-        # Routing
-        if self.router_pre_norm:
-            z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
-        else:
-            z = y
-
-        if self.routing_gate is not None:
-            selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
-        elif bsz == 1:
-            # Stable buffers, not per-call allocations: the BC bsz-1 graph reads the routing tensors
-            # through unpatched nodes (bias adds), whose addresses are baked at capture time
-            if self.bcast_sel_bsz1 is None:
-                self.bcast_sel_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
-                self.bcast_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
-            selected_experts = self.bcast_sel_bsz1
-            routing_weights = self.bcast_weights_bsz1
-        else:
-            selected_experts = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.long, device = self.device)
-            routing_weights = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.half, device = self.device)
-
-        # Extra norm (Gemma4)
-        if self.routed_pre_norm:
-            y = self.routed_pre_norm.forward(y, params, out_dtype = torch.half)
-
-        # Broadcast routing indices and weights
-        if self.routing_device is not None:
-            params["backend"].broadcast(selected_experts, src_device = self.routing_device)
-            params["backend"].broadcast(routing_weights, src_device = self.routing_device)
-
-        # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
-        # share to the worker now so it computes concurrently with the GPU expert paths below
-        # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
+        # Fast Track A.1 zero-alloc fused Router + Top-K + Dedup + Split-K/Fused Small-M
+        # Decode MoE (M=1..12, S<=128): collapses routing_gemv + topk + zeros_like + dedup
+        # + MoE into a single C++ call with zero per-call workspace allocations.
+        has_routed_v4 = hasattr(ext, "exl3_moe_grouped_decode_routed")
+        decode_max_bsz = int(os.environ.get("EXL3_ROCM_GROUPED_MOE_DECODE_MAX_BSZ", "12"))
+        decode_bsz1_ok = (
+            os.environ.get("EXL3_ROCM_GROUPED_MOE_DECODE_BSZ1", "1" if has_routed_v4 else "0") != "0"
+        )
+        routed_v4_done = False
         cpu_partial = None
         cpu_pending = None
-        if self.cpu_split_first is not None and not params.get("autosplit_measure"):
-            cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+        if (
+            has_routed_v4
+            and self.support_grouped_moe
+            and y.dtype == torch.half
+            and os.environ.get("EXL3_ROCM_GROUPED_MOE_DECODE", "1") != "0"
+            and os.environ.get("EXL3_ROCM_GROUPED_MOE_DECODE_ROUTED", "1") != "0"
+            and (bsz >= 2 or decode_bsz1_ok)
+            and bsz <= decode_max_bsz
+            and bsz * self.num_experts_per_tok <= 128
+            and self.num_experts <= 512
+            and self.num_experts_per_tok <= 16
+            and self.intermediate_size > 0
+            and self.num_local_experts > 0
+            and self.router_pre_norm is None
+            and self.routed_pre_norm is None
+            and self.routing_gate is not None
+            and self.routing_cfg is not None
+            and self.routing_device is None
+            and self.cpu_split_first is None
+            and not self.cpu_offload
+            and not params.get("activate_all_experts")
+            and (
+                self.router_type in ("dots", "sqrtsp")
+                # std (softmax over the top-k) only for modules that opt in (Qwen4) and binaries
+                # with the softmax routing ABI (the capability probe sets EXL3_MOE_ROUTING_SOFTMAX)
+                or (self.router_type == "std" and self.softmax_routed_decode
+                    and os.environ.get("EXL3_MOE_ROUTING_SOFTMAX") == "1")
+            )
+            and self.routing_cfg.gate_tensor.dtype == torch.half
+            and self.routing_cfg.router_bias is None
+            and self.routing_cfg.per_expert_scale is None
+        ):
+            rcfg = self.routing_cfg
+            if rcfg.gate_tensor_t is None:
+                rcfg.gate_tensor_t = rcfg.gate_tensor.T.contiguous()
+            y_in = y if y.is_contiguous() else y.contiguous()
+            final_hidden_states = torch.empty_like(y_in, dtype = torch.float)
+            multi_gate = self.multi_gate if self.gated else self.multi_up
+            routing_act = (ROUTING_ACT_SQRTSP if self.router_type == "sqrtsp" else
+                           ROUTING_ACT_SOFTMAX if self.router_type == "std" else ROUTING_ACT_SIGMOID)
+            ext.exl3_moe_grouped_decode_routed(
+                y_in,
+                final_hidden_states,
+                rcfg.gate_tensor_t,
+                _esb_h(rcfg),
+                float(rcfg.routed_scaling_factor if rcfg.routed_scaling_factor is not None else 1.0),
+                routing_act,
+                self.num_experts_per_tok,
+                self.hidden_size,
+                self.intermediate_size,
+                self.routing_first or 0,
+                self.activation_fn_idx,
+                multi_gate.K,
+                self.multi_up.K,
+                self.multi_down.K,
+                multi_gate.ptrs_trellis,
+                multi_gate.ptrs_suh,
+                multi_gate.ptrs_svh,
+                self.multi_up.ptrs_trellis,
+                self.multi_up.ptrs_suh,
+                self.multi_up.ptrs_svh,
+                self.multi_down.ptrs_trellis,
+                self.multi_down.ptrs_suh,
+                self.multi_down.ptrs_svh,
+                multi_gate.mcg,
+                multi_gate.mul1,
+                self.multi_up.mcg,
+                self.multi_up.mul1,
+                self.multi_down.mcg,
+                self.multi_down.mul1,
+                float(self.act_limit or 0.0),
+                float(self.act_up_limit or 0.0),
+            )
+            final_hidden_states = final_hidden_states.reshape(x.shape)
+            routed_v4_done = True
 
-        if self.cpu_offload:
+        if not routed_v4_done:
+            # Routing
+            if self.router_pre_norm:
+                z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
+            else:
+                z = y
+
+            if self.routing_gate is not None:
+                selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            elif bsz == 1:
+                # Stable buffers, not per-call allocations: the BC bsz-1 graph reads the routing tensors
+                # through unpatched nodes (bias adds), whose addresses are baked at capture time
+                if self.bcast_sel_bsz1 is None:
+                    self.bcast_sel_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
+                    self.bcast_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
+                selected_experts = self.bcast_sel_bsz1
+                routing_weights = self.bcast_weights_bsz1
+            else:
+                selected_experts = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.long, device = self.device)
+                routing_weights = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.half, device = self.device)
+
+            # Extra norm (Gemma4)
+            if self.routed_pre_norm:
+                y = self.routed_pre_norm.forward(y, params, out_dtype = torch.half)
+
+            # Broadcast routing indices and weights
+            if self.routing_device is not None:
+                params["backend"].broadcast(selected_experts, src_device = self.routing_device)
+                params["backend"].broadcast(routing_weights, src_device = self.routing_device)
+
+            # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
+            # share to the worker now so it computes concurrently with the GPU expert paths below
+            # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
+            if self.cpu_split_first is not None and not params.get("autosplit_measure"):
+                cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+
+        if routed_v4_done:
+            pass
+
+        elif self.cpu_offload:
             final_hidden_states = self.cpu_offload_forward(x, y, selected_experts, routing_weights, params)
 
         # Empty slice
         elif self.intermediate_size == 0 or self.num_local_experts == 0:
             final_hidden_states = torch.zeros_like(x, dtype = torch.float)
 
+        # Deduplicated Small-M Grouped MoE (non-cooperative RDNA3, bsz=1..12 with S<=128,
+        # covering single-token decode and DSpark linear & tree verify).
+        elif (
+            self.support_grouped_moe
+            and y.dtype == torch.half
+            and hasattr(ext, "exl3_moe_grouped_decode_smallm")
+            and os.environ.get("EXL3_ROCM_GROUPED_MOE_DECODE", "1") != "0"
+            and (bsz >= 2 or decode_bsz1_ok)
+            and bsz <= decode_max_bsz
+            and selected_experts.numel() <= 128
+        ):
+            final_hidden_states = (
+                torch.empty_like(y, dtype = torch.float)
+                if has_routed_v4
+                else torch.zeros_like(y, dtype = torch.float)
+            )
+            multi_gate = self.multi_gate if self.gated else self.multi_up
+            y_in = y if y.is_contiguous() else y.contiguous()
+            sel_in = selected_experts if selected_experts.is_contiguous() else selected_experts.contiguous()
+            w_in = routing_weights if routing_weights.dtype == torch.half else routing_weights.half()
+            if not w_in.is_contiguous():
+                w_in = w_in.contiguous()
+            ext.exl3_moe_grouped_decode_smallm(
+                y_in,
+                final_hidden_states,
+                sel_in,
+                w_in,
+                self.hidden_size,
+                self.intermediate_size,
+                self.routing_first or 0,
+                self.activation_fn_idx,
+                multi_gate.K,
+                self.multi_up.K,
+                self.multi_down.K,
+                multi_gate.ptrs_trellis,
+                multi_gate.ptrs_suh,
+                multi_gate.ptrs_svh,
+                self.multi_up.ptrs_trellis,
+                self.multi_up.ptrs_suh,
+                self.multi_up.ptrs_svh,
+                self.multi_down.ptrs_trellis,
+                self.multi_down.ptrs_suh,
+                self.multi_down.ptrs_svh,
+                multi_gate.mcg,
+                multi_gate.mul1,
+                self.multi_up.mcg,
+                self.multi_up.mul1,
+                self.multi_down.mcg,
+                self.multi_down.mul1,
+                float(self.act_limit or 0.0),
+                float(self.act_up_limit or 0.0),
+            )
+            final_hidden_states = final_hidden_states.reshape(x.shape)
+
         # Torch/C++/fused path
         elif (
-            (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
+            ((bsz >= self.f_threshold or noncoop_sharded_multi) and not bszn_eligible) or not self.is_quantized or
             self.config.infer_params.no_reconstruct or
             not (self.support_quant_paths or bszn_eligible)
         ):
             final_hidden_states = torch.zeros_like(y, dtype = torch.float)
 
-            # if self.routing_device is None or self.num_local_experts == self.num_experts:
-            #     expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes = self.num_local_experts)
-            # else:
-            #     selected_experts -= self.routing_first
-            #     invalid = (selected_experts < 0) | (selected_experts >= self.num_local_experts)
-            #     shifted = torch.where(invalid, torch.zeros_like(selected_experts), selected_experts + 1)
-            #     expert_mask = F.one_hot(shifted, num_classes = self.num_local_experts + 1)[..., 1:]
+            # Non-cooperative RDNA3 Grouped-MoE Prefill WMMA: zero host sync, no
+            # expert_count.tolist(), handles arbitrary hot-expert token counts.
+            if (
+                self.support_grouped_moe
+                and y.dtype == torch.half
+                and hasattr(ext, "exl3_moe_grouped_prefill")
+                and os.environ.get("EXL3_ROCM_GROUPED_MOE_PREFILL", "1") != "0"
+            ):
+                multi_gate = self.multi_gate if self.gated else self.multi_up
+                y_in = y if y.is_contiguous() else y.contiguous()
+                sel_in = selected_experts if selected_experts.is_contiguous() else selected_experts.contiguous()
+                w_in = routing_weights if routing_weights.dtype == torch.half else routing_weights.half()
+                if not w_in.is_contiguous():
+                    w_in = w_in.contiguous()
+                ext.exl3_moe_grouped_prefill(
+                    y_in,
+                    final_hidden_states,
+                    sel_in,
+                    w_in,
+                    self.hidden_size,
+                    self.intermediate_size,
+                    self.routing_first or 0,
+                    self.activation_fn_idx,
+                    multi_gate.K,
+                    self.multi_up.K,
+                    self.multi_down.K,
+                    multi_gate.ptrs_trellis,
+                    multi_gate.ptrs_suh,
+                    multi_gate.ptrs_svh,
+                    self.multi_up.ptrs_trellis,
+                    self.multi_up.ptrs_suh,
+                    self.multi_up.ptrs_svh,
+                    self.multi_down.ptrs_trellis,
+                    self.multi_down.ptrs_suh,
+                    self.multi_down.ptrs_svh,
+                    multi_gate.mcg,
+                    multi_gate.mul1,
+                    self.multi_up.mcg,
+                    self.multi_up.mul1,
+                    self.multi_down.mcg,
+                    self.multi_down.mul1,
+                    float(self.act_limit or 0.0),
+                    float(self.act_up_limit or 0.0),
+                )
 
-            if self.num_local_experts is None or self.num_local_experts > 0:
+            elif self.num_local_experts is None or self.num_local_experts > 0:
 
                 num_ex = self.num_local_experts or self.num_experts
 
@@ -1135,7 +1391,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.multi_down.mcg,
                         self.multi_down.mul1,
                         self.act_limit,
-                        num_active
+                        num_active,
+                        *( (self.act_up_limit,) if self.activation_fn == "swiglu_softcap" else () )
                     )
                     min_rows = TEMP_ROWS_FUSED
                 else:
@@ -1160,8 +1417,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     current_state = y.index_select(0, top_x)
 
                     if self.bc is not None and self.support_quant_paths:
-                        # Graph path
-                        if count <= TEMP_ROWS_GRAPH:
+                        # Graph path (skip in non-cooperative WSL mode; use DQ path instead)
+                        if count <= TEMP_ROWS_GRAPH and not noncoop:
                             self.bc.run_single_expert(current_state, expert_idx)
                             current_state = self.experts_cfg.out_d2[:count]
 
@@ -1412,7 +1669,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             if self.shared_experts_post_norm:
                 y = self.shared_experts_post_norm.forward(y, params)
             if self.shared_gate:
-                if bsz > 32:
+                if bsz > 32 or not self.fused_shared_gate:
                     z = self.shared_gate.forward(x, params)
                     ext.add_sigmoid_gate(y, z, final_hidden_states)
                 else:
@@ -1505,6 +1762,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 "act_limit": self.act_limit,
                 "alt_residual_channel": self.alt_residual_channel,
                 "key_tid2eid": self.tid2eid_key,
+                "fused_shared_gate": self.fused_shared_gate,
             },
             # Hash-MoE bootstrap layers (DeepSeek-V4): frozen token->experts table, needed
             # wherever routing runs (the output device, like the routing gate)

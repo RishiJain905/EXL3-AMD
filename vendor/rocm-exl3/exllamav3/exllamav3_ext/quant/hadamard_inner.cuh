@@ -6,6 +6,8 @@
 // Non-gated relu2 (NemotronH): the g input is unused (its GEMM is skipped by the caller); the
 // gate lane is set to relu(u) so the gate multiply below yields relu(u) * u = relu^2(u) exactly
 #define ACT_RELU2_NOGATE 2
+// Inkling2 softcapped swiglu: gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * tanh(u / up_cap)
+#define ACT_SILU_SOFTCAP 3
 
 // Hadamard transform 128-element vector across one warp, with optional pre and post scales
 
@@ -291,7 +293,8 @@ void had_hf_r_128_guad_inner
     const half* __restrict__ pre_scale_d,
     const float r_scale,
     const float act_limit,
-    const int act_function
+    const int act_function,
+    const float act_up_limit = 0.0f
 )
 {
     int t = threadIdx.x & 31;
@@ -364,41 +367,61 @@ void had_hf_r_128_guad_inner
     }
 
     // Activation
-    switch (act_function)
+    if (act_function == ACT_SILU_SOFTCAP)
     {
-        case ACT_SILU:
-            vg.x = _silu(vg.x);
-            vg.y = _silu(vg.y);
-            break;
-
-        case ACT_GELU:
-            vg.x = _gelu(vg.x);
-            vg.y = _gelu(vg.y);
-            break;
-
-        case ACT_RELU2_NOGATE:
-            vg.x = __hmax2(vu.x, __float2half2_rn(0.0f));
-            vg.y = __hmax2(vu.y, __float2half2_rn(0.0f));
-            break;
-
-        default:
-            break;
+        auto _softcap_mul = [&](const half2 g2, const half2 u2)
+        {
+            float2 gf = __half22float2(g2);
+            float2 uf = __half22float2(u2);
+            float sx = 1.0f / (1.0f + __expf(-gf.x));
+            float sy = 1.0f / (1.0f + __expf(-gf.y));
+            float gcx = (act_limit > 0.0f) ? (act_limit * tanhf(gf.x / act_limit)) : gf.x;
+            float gcy = (act_limit > 0.0f) ? (act_limit * tanhf(gf.y / act_limit)) : gf.y;
+            float ucx = (act_up_limit > 0.0f) ? (act_up_limit * tanhf(uf.x / act_up_limit)) : uf.x;
+            float ucy = (act_up_limit > 0.0f) ? (act_up_limit * tanhf(uf.y / act_up_limit)) : uf.y;
+            return __floats2half2_rn(gcx * sx * ucx, gcy * sy * ucy);
+        };
+        vg.x = _softcap_mul(vg.x, vu.x);
+        vg.y = _softcap_mul(vg.y, vu.y);
     }
-
-    // Optional activation limits
-    if (act_limit != 0.0f)
+    else
     {
-        vu.x = __hmax2(vu.x, __float2half2_rn(-act_limit));
-        vu.y = __hmax2(vu.y, __float2half2_rn(-act_limit));
-        vu.x = __hmin2(vu.x, __float2half2_rn(act_limit));
-        vu.y = __hmin2(vu.y, __float2half2_rn(act_limit));
-        vg.x = __hmin2(vg.x, __float2half2_rn(act_limit));
-        vg.y = __hmin2(vg.y, __float2half2_rn(act_limit));
-    }
+        switch (act_function)
+        {
+            case ACT_SILU:
+                vg.x = _silu(vg.x);
+                vg.y = _silu(vg.y);
+                break;
 
-    // Gate
-    vg.x = __hmul2(vg.x, vu.x);
-    vg.y = __hmul2(vg.y, vu.y);
+            case ACT_GELU:
+                vg.x = _gelu(vg.x);
+                vg.y = _gelu(vg.y);
+                break;
+
+            case ACT_RELU2_NOGATE:
+                vg.x = __hmax2(vu.x, __float2half2_rn(0.0f));
+                vg.y = __hmax2(vu.y, __float2half2_rn(0.0f));
+                break;
+
+            default:
+                break;
+        }
+
+        // Optional activation limits
+        if (act_limit != 0.0f)
+        {
+            vu.x = __hmax2(vu.x, __float2half2_rn(-act_limit));
+            vu.y = __hmax2(vu.y, __float2half2_rn(-act_limit));
+            vu.x = __hmin2(vu.x, __float2half2_rn(act_limit));
+            vu.y = __hmin2(vu.y, __float2half2_rn(act_limit));
+            vg.x = __hmin2(vg.x, __float2half2_rn(act_limit));
+            vg.y = __hmin2(vg.y, __float2half2_rn(act_limit));
+        }
+
+        // Gate
+        vg.x = __hmul2(vg.x, vu.x);
+        vg.y = __hmul2(vg.y, vu.y);
+    }
 
     // Pre scale (d)
     half4 scales_d = ((half4*) pre_scale_d)[i];

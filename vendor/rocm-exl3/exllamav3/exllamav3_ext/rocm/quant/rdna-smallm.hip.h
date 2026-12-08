@@ -15,7 +15,7 @@ void exl3_smallm_had(const void* input, void* output, const half* scales, int si
     int offset = warp * 128;
     // The shared Hadamard helper itself uses blockIdx.y in its scale index.
     // Keep y=0 and put independent input rows on z instead.
-    int row_offset = blockIdx.z * size + offset;
+    size_t row_offset = (size_t) blockIdx.z * size + offset;
     if constexpr (FP32)
         had_ff_r_128_inner<false, true>((const float*) input + row_offset,
             (float*) output + row_offset, scales + offset, 0.088388347648f);
@@ -46,18 +46,18 @@ void exl3_smallm_dot(const half* __restrict__ A, const uint16_t* __restrict__ B,
 
     // Keep accumulation order while overlapping tiles for narrow high-bit rows.
     // Low-bit formats and wider rows retain the lower register footprint.
-    #pragma clang loop unroll_count(M <= 3 && BITS >= 4 && BITS <= 6 ? 2 : 1)
+    #pragma clang loop unroll_count(M <= 3 && BITS >= 5 && BITS <= 6 ? 4 : (M <= 3 && (BITS == 4 || BITS == 8) ? 2 : 1))
     for (int tile_k = begin; tile_k < end; ++tile_k)
     {
         const uint32_t* packed = (const uint32_t*)
-            (B + (tile_k * n_tiles + tile_n) * (16 * BITS));
+            (B + ((size_t) tile_k * n_tiles + tile_n) * (16 * BITS));
         FragB frag0, frag1;
         dq_dispatch<BITS, CB>(packed, lane << 3, frag0, frag1);
         // Decode once, then use the same fragments for every input row.
         #pragma unroll
         for (int row = 0; row < M; ++row)
         {
-            const half2* a = (const half2*) (A + row * size_k + tile_k * 16);
+            const half2* a = (const half2*) (A + (size_t) row * size_k + tile_k * 16);
             half2 a01 = a[r0 >> 1];
             half2 a89 = a[(r0 >> 1) + 4];
             acc_a[row] = __builtin_amdgcn_fdot2(a01, frag0[0], acc_a[row], false);
@@ -89,7 +89,7 @@ void exl3_smallm_dot(const half* __restrict__ A, const uint16_t* __restrict__ B,
             float value = 0.0f;
             #pragma unroll
             for (int w = 0; w < WARPS; ++w) value += partial[row][w][lane];
-            int index = row * size_n + tile_n * 16 + lane;
+            size_t index = (size_t) row * size_n + tile_n * 16 + lane;
             if constexpr (FP32) ((float*) C)[index] = value;
             else ((half*) C)[index] = __float2half(value);
         }
@@ -193,7 +193,7 @@ static bool exl3_smallm_try_launch(const half* a, const uint16_t* b, void* c,
     // small-M m>9 rejection below. No flag set means no behavior change.
     if (exl3_packed_mid_try(a,b,c,m,k,n,bits,cb,fp32,suh,ah,svh,stream))
         return true;
-    if (bits == 5 || bits == 6)
+    if (bits == 5 || bits == 6 || bits == 8)
         return exl3_smallm_highbit_try(a,b,c,m,k,n,bits,cb,fp32,suh,ah,svh,stream);
     const char* flag = std::getenv("EXL3_SMALLM");
     if (!flag || atoi(flag) != 1 || (m < 2 || m > 9) || (cb != 0 && cb != 2) ||

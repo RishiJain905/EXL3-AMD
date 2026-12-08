@@ -6,14 +6,18 @@ shared by the launcher, evaluator and server. Defaults preserve the existing
 f16 cache; only global-attention layers are affected, recurrent state never
 is. These are integer packed formats, not floating point: no fp8 alias.
 Q6/Q5 are inherited uniform rotated integer formats, not AsterKV or TurboQuant.
-The experimental aster5 format has a separate nonuniform encoder/decoder.
+The experimental aster5 and turbo4/turbo4_qjl formats have separate nonuniform
+encoders/decoders (H32 rotation + Lloyd-Max codebooks, plus optional 1-bit QJL
+Key residual for turbo4_qjl).
 """
 import sys
 from pathlib import Path
 
-CACHE_TYPES = ("f16", "q8", "q6", "q5", "q4", "aster5")
+CACHE_TYPES = ("f16", "q8", "q6", "q5", "q4", "aster5", "turbo4", "turbo4_qjl")
 ATTENTION_PROFILES = ("auto", "default", "long")
+PREFILL_STAGING = ("on", "off")
 _BITS = {"q8": 8, "q6": 6, "q5": 5, "q4": 4}
+_SYMMETRIC_NONUNIFORM = ("aster5", "turbo4", "turbo4_qjl")
 
 
 def _cache_policy():
@@ -38,6 +42,9 @@ def add_cache_precision_args(parser):
                         help="Attention V cache precision; defaults to --cache-type, then f16")
     parser.add_argument("--attention-profile", choices=ATTENTION_PROFILES, default="auto",
                         help="Automatic measured attention scheduling (default); default and long retain diagnostic profiles")
+    parser.add_argument("--prefill-staging", choices=PREFILL_STAGING, default="on",
+                        help="Quantized KV: dequantize the referenced window to an FP16 scratch for chunked "
+                             "prefill (default on); off keeps in-kernel dequantization (diagnostic)")
     parser.add_argument("--cache-policy", type=Path, default=None,
                         help="Experimental offline JSON precision profile for every attention layer; requires a quantized cache type")
     return parser
@@ -86,8 +93,9 @@ def resolve_cache_types(args):
     if (k == "f16") != (v == "f16"):
         raise ValueError(f"Unsupported KV cache mix K={k} V={v}; "
                          "CacheLayer_quant needs both sides quantized (q8/q6/q5/q4) or both f16")
-    if (k == "aster5") != (v == "aster5"):
-        raise ValueError("Unsupported KV cache mix: experimental aster5 requires both K and V")
+    for fmt in _SYMMETRIC_NONUNIFORM:
+        if (k == fmt) != (v == fmt):
+            raise ValueError(f"Unsupported KV cache mix: {fmt} requires both K and V")
     policy_path = getattr(args, "cache_policy", None)
     if policy_path is not None:
         if k == "f16":
@@ -96,12 +104,24 @@ def resolve_cache_types(args):
     return k, v
 
 
+def qc_staging_env(cache_k, cache_v, prefill_staging):
+    """EXL3_QC_STAGING value for the backend, or None to keep the vendored default (1).
+
+    Staging dequantizes each prefill chunk's referenced window once into a shared FP16
+    scratch (one layer's K/V for the whole pool) and runs the FP16 prefill kernel over it.
+    See docs/PREFILL-ATTENTION.md.
+    """
+    if prefill_staging not in PREFILL_STAGING:
+        raise ValueError(f"Unknown prefill staging {prefill_staging!r}")
+    return "0" if is_quantized(cache_k, cache_v) and prefill_staging == "off" else None
+
+
 def is_quantized(cache_k, cache_v):
     """True when the resolved pair uses the packed integer cache."""
     return cache_k != "f16" or cache_v != "f16"
 
 
-def cache_kwargs(cache_k, cache_v, *, quant_layer_type=None, aster_layer_type=None):
+def cache_kwargs(cache_k, cache_v, *, quant_layer_type=None, aster_layer_type=None, turbo4_layer_type=None):
     """Cache constructor kwargs; {} preserves the f16 default path.
 
     The caller passes the imported upstream CacheLayer_quant; the import
@@ -116,6 +136,20 @@ def cache_kwargs(cache_k, cache_v, *, quant_layer_type=None, aster_layer_type=No
             from exllamav3.cache.aster import CacheLayer_aster
             aster_layer_type = CacheLayer_aster
         return {"layer_type": aster_layer_type, "k_bits": 5, "v_bits": 5, "compand_a": 0}
+    if cache_k in ("turbo4", "turbo4_qjl") or cache_v in ("turbo4", "turbo4_qjl"):
+        if cache_k != cache_v:
+            fmt = cache_k if cache_k in ("turbo4", "turbo4_qjl") else cache_v
+            raise ValueError(f"Unsupported KV cache mix: {fmt} requires both K and V")
+        if turbo4_layer_type is None:
+            from exllamav3.cache.turbo4 import CacheLayer_turbo4
+            turbo4_layer_type = CacheLayer_turbo4
+        return {
+            "layer_type": turbo4_layer_type,
+            "k_bits": 4,
+            "v_bits": 4,
+            "compand_a": 0,
+            "qjl": cache_k == "turbo4_qjl",
+        }
     if (cache_k == "f16") != (cache_v == "f16"):
         raise ValueError(f"Unsupported KV cache mix K={cache_k} V={cache_v}; "
                          "CacheLayer_quant needs both sides quantized (q8/q6/q5/q4) or both f16")
@@ -130,10 +164,15 @@ def cache_kwargs(cache_k, cache_v, *, quant_layer_type=None, aster_layer_type=No
     return {"layer_type": quant_layer_type, "k_bits": k_bits, "v_bits": v_bits, "compand_a": 0}
 
 
-def model_cache_options(args, config_bytes, models, *, quant_layer_type=None, aster_layer_type=None):
+def model_cache_options(args, config_bytes, models, *, quant_layer_type=None, aster_layer_type=None, turbo4_layer_type=None):
     """Validate all active components before constructing any cache or loading weights."""
     k, v = resolve_cache_types(args)
-    base = cache_kwargs(k, v, quant_layer_type=quant_layer_type, aster_layer_type=aster_layer_type)
+    base = cache_kwargs(
+        k, v,
+        quant_layer_type=quant_layer_type,
+        aster_layer_type=aster_layer_type,
+        turbo4_layer_type=turbo4_layer_type,
+    )
     options = {name: dict(base) for name in models}
     policy_path = getattr(args, "cache_policy", None)
     if policy_path is None:
@@ -146,7 +185,12 @@ def model_cache_options(args, config_bytes, models, *, quant_layer_type=None, as
     assignments = policy_module.validate_cache_policy(policy, config_bytes, descriptors)
     for name, layers in assignments.items():
         options[name]["layer_overrides"] = {
-            idx: cache_kwargs(ck, cv, quant_layer_type=quant_layer_type, aster_layer_type=aster_layer_type)
+            idx: cache_kwargs(
+                ck, cv,
+                quant_layer_type=quant_layer_type,
+                aster_layer_type=aster_layer_type,
+                turbo4_layer_type=turbo4_layer_type,
+            )
             for idx, (ck, cv) in layers.items()}
     return options, policy_module.policy_summary(policy)
 
@@ -185,8 +229,8 @@ def cache_storage(cache, *, cache_k=None, cache_v=None):
         size = sum(_tensor_bytes(tensor) for tensor in tensors)
         total += size
         fmt = getattr(layer, "cache_format", None)
-        k = "aster5" if fmt == "aster5" else "q" + str(layer.k_bits) if hasattr(layer, "k_bits") else cache_k
-        v = "aster5" if fmt == "aster5" else "q" + str(layer.v_bits) if hasattr(layer, "v_bits") else cache_v
+        k = fmt if fmt in _SYMMETRIC_NONUNIFORM else "q" + str(layer.k_bits) if hasattr(layer, "k_bits") else cache_k
+        v = fmt if fmt in _SYMMETRIC_NONUNIFORM else "q" + str(layer.v_bits) if hasattr(layer, "v_bits") else cache_v
         layers.append({"class": type(layer).__name__, "tensor_shapes": shapes, "tensor_bytes": size,
                        "layer_idx": instance[0] if isinstance(instance, tuple) else instance,
                        "cache_k": k, "cache_v": v})

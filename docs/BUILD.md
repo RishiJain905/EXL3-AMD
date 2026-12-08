@@ -75,6 +75,13 @@ recurrence. They are selected automatically within their supported geometry;
 single-token GDN and unsupported shapes keep the previous implementation.
 Rebuild and register the resulting binary to receive these changes. Native
 binaries and benchmark artifacts are not source dependencies or release assets.
+
+Narrow-GEMM ABI 1 (`quantlab_exl3_narrow_gemm_abi`) adds a deterministic dense
+kernel for decode-sized projections: FP16 GatedDeltaNet `in_proj_a`/`in_proj_b`
+through `hgemm` and the BF16 MTP draft projections. It is selected automatically
+from the verified binary; `--no-narrow-gemm` restores BLAS for diagnosis and older
+binaries keep BLAS. Validate a build with `--checks narrow-gemm`.
+[Profile and measurements](DECODE-PROFILING.md).
 See [native kernel qualification](NATIVE-KERNEL-PERFORMANCE.md) for the measured
 9B/27B gains, rejected experiments and hardware limits.
 
@@ -85,6 +92,16 @@ python run.py -m "MODEL_DIRECTORY" -c 4096 -n 32 -p "Say hello."
 ```
 
 Use `python3` on Linux. Registration writes ignored `.runtime/installation.toml`, selects no model and refuses overwrite. The launcher verifies the extension hash and permission gates before execution.
+
+A model architecture can use its own native build while every other model keeps the registered default. Add a table per architecture name (the `architectures` entry of the model's `config.json`) under `[runtime]` in the source config, or in an existing `.runtime/installation.toml`:
+
+```toml
+[runtime.architectures.'Qwen4MoeForConditionalGeneration']
+extension_dir = 'F:/path/to/qwen4-build/lib'
+extension_sha256 = '<64 hex characters>'
+```
+
+Registration validates and carries these tables. When `-m` names a model with a matching architecture, the launcher uses that build (printing `Native build for <architecture>: <dir>`) and verifies its hash as usual.
 
 Conversion utilities need original high-precision weights and explicit calibration inputs. Bundled upstream calibration/reference corpora are excluded. Pass `--cal_data` a Safetensors file containing `input_ids` of shape `(rows, columns)`, produced with the same tokenizer; use `--cal_rows` and `--cal_cols` within that file's dimensions. Check the vendored converter's `--help` for other options. Cloning supplies neither a model nor calibration data.
 

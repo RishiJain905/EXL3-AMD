@@ -13,6 +13,10 @@
 
 #ifdef __linux__
 #include <dlfcn.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #else
 #include <intrin.h>
 #include <windows.h>
@@ -176,6 +180,19 @@ inline void store_release_u32(uint32_t* p, uint32_t v)
 #endif
 }
 
+inline void futex_wait_timed_shared(uint32_t* addr, uint32_t expected, long nsec)
+{
+#ifdef __linux__
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = nsec;
+    syscall(SYS_futex, addr, FUTEX_WAIT, expected, &ts, nullptr, 0);
+#else
+    (void) addr; (void) expected; (void) nsec;
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+#endif
+}
+
 inline size_t align64(size_t x) { return (x + 63) & ~size_t(63); }
 
 } // namespace
@@ -230,8 +247,8 @@ void exl3_moe_cpu_worker_run
             if (wake != s_last_wake) { s_last_wake = wake; s_idle = 0; }
             if (load_acquire_u32(stage_tail) == shead)
             {
-                if (++s_idle < 65536) { cpu_pause_(); continue; }
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                if (++s_idle < 500000) { cpu_pause_(); continue; }
+                futex_wait_timed_shared(stage_tail, shead, 1000000L);
                 continue;
             }
             s_idle = 0;
@@ -286,10 +303,11 @@ void exl3_moe_cpu_worker_run
 
         if (load_acquire_u32(jobs_tail) == head)
         {
-            // Spin hard in-pass (jobs arrive within microseconds of the GPU reaching the layer),
-            // back off to naps when the queue has been dry for a while
-            if (++idle < 65536) { cpu_pause_(); continue; }
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            // Spin hard in-pass (jobs arrive within microseconds-to-a-few-ms across layers),
+            // then park in a timed cross-process futex wait so parent FUTEX_WAKE wakes in ~3 us
+            // while still checking quit / pass_wake cleanly for non-futex callers.
+            if (++idle < 500000) { cpu_pause_(); continue; }
+            futex_wait_timed_shared(jobs_tail, head, 1000000L);
             continue;
         }
         idle = 0;

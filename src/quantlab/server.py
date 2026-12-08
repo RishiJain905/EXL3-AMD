@@ -12,7 +12,8 @@ Engine contract:
     for context/template problems. The tool kwargs are only passed for
     tool-related chat requests; ordinary requests keep the original three
     kwargs. ``sampling`` is the validated sampling dict (always passed);
-    ``template_kwargs`` carries ``enable_thinking`` when the client sent it.
+    ``template_kwargs`` carries ``enable_thinking`` and ``reasoning_effort`` when the client sent
+    them.
     ``max_tokens=None`` uses the remaining context after prompt/draft reserve;
     a positive integer is an explicit client output limit.
   - ``generate(prepared)`` -> async generator yielding dicts with ``text``
@@ -119,6 +120,7 @@ _CHAT_KEYS = frozenset(
         "frequency_penalty",
         "seed",
         "chat_template_kwargs",
+        "reasoning_effort",
         "tools",
         "tool_choice",
         "parallel_tool_calls",
@@ -234,7 +236,8 @@ def _check_sampling(body: dict) -> dict:
         raise _Invalid(str(exc))
 
 
-_TEMPLATE_KWARGS_KEYS = frozenset({"enable_thinking"})
+_TEMPLATE_KWARGS_KEYS = frozenset({"enable_thinking", "reasoning_effort"})
+_EFFORT_RE = re.compile(r"[a-z]{1,16}")
 
 
 def _check_template_kwargs(body: dict) -> dict | None:
@@ -249,6 +252,27 @@ def _check_template_kwargs(body: dict) -> dict | None:
     if "enable_thinking" in kwargs and not _is_bool(kwargs["enable_thinking"]):
         raise _Invalid("chat_template_kwargs.enable_thinking must be a boolean")
     return dict(kwargs)
+
+
+def _check_reasoning_effort(body: dict, kwargs: dict | None) -> dict | None:
+    """Top-level `reasoning_effort` (OpenAI's name) and `chat_template_kwargs.reasoning_effort` are
+    passed to the chat template, which owns the allowed values (Qwen4: xhigh, high, low, off);
+    here they must be short lowercase words and must not disagree."""
+    efforts = []
+    if "reasoning_effort" in body:
+        efforts.append(("reasoning_effort", body["reasoning_effort"]))
+    if kwargs and "reasoning_effort" in kwargs:
+        efforts.append(("chat_template_kwargs.reasoning_effort", kwargs["reasoning_effort"]))
+    for name, value in efforts:
+        if not isinstance(value, str) or not _EFFORT_RE.fullmatch(value):
+            raise _Invalid(f"{name} must be a short lowercase word")
+    if len(efforts) == 2 and efforts[0][1] != efforts[1][1]:
+        raise _Invalid("reasoning_effort and chat_template_kwargs.reasoning_effort disagree")
+    if not efforts:
+        return kwargs
+    out = dict(kwargs or {})
+    out["reasoning_effort"] = efforts[0][1]
+    return out
 
 
 def _normalize_content(value: Any, ctx: str, *, allow_null: bool, allow_images=False):
@@ -915,6 +939,8 @@ def create_app(engine: Any, request_timeout: float | None = None, max_pending: i
             max_tokens = _check_max_tokens(body, allow_alias=(kind == "chat"))
             stream, include_usage = _check_stream(body)
             template_kwargs = _check_template_kwargs(body) if kind == "chat" else None
+            if kind == "chat":
+                template_kwargs = _check_reasoning_effort(body, template_kwargs)
             if kind == "chat":
                 messages = _check_messages(body, allow_images=allow_images)
                 prompt = None

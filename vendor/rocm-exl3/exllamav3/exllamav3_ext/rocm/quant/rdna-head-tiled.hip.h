@@ -201,6 +201,7 @@ static void exl3_head_tiled_launch_typed(const half* a, const uint16_t* b,
         case 4: HEAD_TILED_CB(4); break;
         case 5: HEAD_TILED_DOT(5, 2); break;
         case 6: HEAD_TILED_DOT(6, 2); break;
+        case 8: HEAD_TILED_DOT(8, 2); break;
     }
     #undef HEAD_TILED_CB
     #undef HEAD_TILED_DOT
@@ -214,7 +215,7 @@ static bool exl3_head_tiled_try(const half* a, const uint16_t* b, void* c,
 {
     const char* flag = std::getenv("EXL3_HEAD_TILED");
     if (!flag || atoi(flag) != 1) return false;
-    if (m != 1 && m != 2 && m != 3 && m != 5) return false;
+    if (m < 1 || m > 8) return false;
     if (k <= 0 || k % 128 || k > 65536) return false;
     // Boundary n == 32768 (n/16 == EXL3_GEMV_SPLITK_MAX_TILES) stays on the old
     // path: its split-K reduction differs there.
@@ -226,7 +227,7 @@ static bool exl3_head_tiled_try(const half* a, const uint16_t* b, void* c,
     }
     else if (cb == 2)
     {
-        if (bits < 2 || bits > 6) return false;
+        if ((bits < 2 || bits > 6) && bits != 8) return false;
     }
     else return false;
     if (!a || !b || !c || !suh || !ah || !svh) return false;
@@ -250,7 +251,11 @@ static bool exl3_head_tiled_try(const half* a, const uint16_t* b, void* c,
         case 1: exl3_head_tiled_launch_typed<1>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
         case 2: exl3_head_tiled_launch_typed<2>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
         case 3: exl3_head_tiled_launch_typed<3>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
+        case 4: exl3_head_tiled_launch_typed<4>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
         case 5: exl3_head_tiled_launch_typed<5>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
+        case 6: exl3_head_tiled_launch_typed<6>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
+        case 7: exl3_head_tiled_launch_typed<7>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
+        case 8: exl3_head_tiled_launch_typed<8>(a,b,c,k,n,bits,cb,suh,ah,svh,stream); break;
         default: return false;
     }
     exl3_head_tiled_call_count.fetch_add(1, std::memory_order_relaxed);
@@ -306,7 +311,7 @@ void exl3_head_repacked(const at::Tensor& x, const at::Tensor& packed,
 
     int64_t m = x.size(0);
     int64_t k = x.size(1);
-    TORCH_CHECK(m == 1 || m == 2 || m == 3 || m == 5, "M must be one of (1,2,3,5)");
+    TORCH_CHECK(m >= 1 && m <= 8, "M must be in 1..8");
     TORCH_CHECK(k > 0 && k % 128 == 0 && k <= 65536,
         "K must be a positive multiple of 128, at most 65536");
     TORCH_CHECK(output.size(0) == m, "output rows must match x");
@@ -319,7 +324,7 @@ void exl3_head_repacked(const at::Tensor& x, const at::Tensor& packed,
     }
     else if (codebook == 2)
     {
-        TORCH_CHECK(bits >= 2 && bits <= 6, "cb2 supports bits 2..6");
+        TORCH_CHECK((bits >= 2 && bits <= 6) || bits == 8, "cb2 supports bits 2..6 or 8");
     }
     else
     {
@@ -332,7 +337,7 @@ void exl3_head_repacked(const at::Tensor& x, const at::Tensor& packed,
     TORCH_CHECK(svh.size(0) == n, "svh must have N elements");
     TORCH_CHECK(input_scratch.size(0) == m && input_scratch.size(1) == k,
         "input_scratch must be (M,K)");
-    TORCH_CHECK(m <= 5 && k <= 65536 && n <= 1048576, "M/K/N out of supported integer range");
+    TORCH_CHECK(m <= 8 && k <= 65536 && n <= 1048576, "M/K/N out of supported integer range");
 
     // Written buffers must not overlap any other tensor's storage.
     const at::Tensor* others_in[] = { &x, &packed, &suh, &svh, &output };
@@ -356,33 +361,23 @@ void exl3_head_repacked(const at::Tensor& x, const at::Tensor& packed,
     int bi = (int) bits;
     int cb = (int) codebook;
 
+    #define HEAD_REPACKED_M(ROWS) \
+        if (out_fp32) exl3_head_tiled_launch_typed<ROWS, true, true>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb, \
+            suh_ptr, ah_ptr, svh_ptr, stream); \
+        else exl3_head_tiled_launch_typed<ROWS, true, false>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb, \
+            suh_ptr, ah_ptr, svh_ptr, stream)
     switch (m)
     {
-        case 1:
-            if (out_fp32) exl3_head_tiled_launch_typed<1, true, true>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            else exl3_head_tiled_launch_typed<1, true, false>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            break;
-        case 2:
-            if (out_fp32) exl3_head_tiled_launch_typed<2, true, true>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            else exl3_head_tiled_launch_typed<2, true, false>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            break;
-        case 3:
-            if (out_fp32) exl3_head_tiled_launch_typed<3, true, true>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            else exl3_head_tiled_launch_typed<3, true, false>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            break;
-        case 5:
-            if (out_fp32) exl3_head_tiled_launch_typed<5, true, true>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            else exl3_head_tiled_launch_typed<5, true, false>(x_ptr, b_ptr, out_ptr, ki, ni, bi, cb,
-                suh_ptr, ah_ptr, svh_ptr, stream);
-            break;
+        case 1: HEAD_REPACKED_M(1); break;
+        case 2: HEAD_REPACKED_M(2); break;
+        case 3: HEAD_REPACKED_M(3); break;
+        case 4: HEAD_REPACKED_M(4); break;
+        case 5: HEAD_REPACKED_M(5); break;
+        case 6: HEAD_REPACKED_M(6); break;
+        case 7: HEAD_REPACKED_M(7); break;
+        case 8: HEAD_REPACKED_M(8); break;
     }
+    #undef HEAD_REPACKED_M
     cuda_check(cudaPeekAtLastError());
     exl3_head_repacked_call_count.fetch_add(1, std::memory_order_relaxed);
 }

@@ -124,11 +124,13 @@ static Exl3MgemvParams* exl3_mgemv_param_block(int device, bool allow_alloc)
 // Slot resolution, shared by all four kernels
 // -----------------------------------------------------------------------------
 // Returns the matrix index for slot j and, through orig_pos, the position in
-// the ORIGINAL indices/weights arrays that slot j came from (equal to j when no
-// packing is active; the cooperative kernel packs weights alongside indices, so
-// weights are always addressed by packed slot once packing has happened --
-// which for this path means "the j-th valid original position").
-// Returns -1 when slot j has no matrix (fewer than j+1 indices in range).
+// the ORIGINAL indices/weights arrays that slot j came from.
+// - At num_tokens == 1 with min_index >= 0, matches the cooperative kernel's
+//   compacted slot numbering (slot j is the j-th in-range index).
+// - At num_tokens > 1 with min_index >= 0, matches the cooperative kernel's
+//   position-preserving mask (slot j stays at j; out-of-range slots return -1
+//   in place so per-token slot runs and bszm_in > 1 input rows stay aligned).
+// Returns -1 when slot j has no active local matrix.
 __device__ __forceinline__ int exl3_mgemv_mat_index
 (
     const int64_t* __restrict__ indices,
@@ -136,6 +138,7 @@ __device__ __forceinline__ int exl3_mgemv_mat_index
     int bszm,
     int min_index,
     int max_index,
+    int num_tokens,
     int* orig_pos
 )
 {
@@ -148,6 +151,12 @@ __device__ __forceinline__ int exl3_mgemv_mat_index
     {
         *orig_pos = j;
         return (int) indices[j];
+    }
+    if (num_tokens > 1)
+    {
+        *orig_pos = j;
+        int idx = (int) indices[j];
+        return (idx >= min_index && idx < max_index) ? (idx - min_index) : -1;
     }
     int seen = 0;
     for (int i = 0; i < bszm; ++i)
@@ -207,7 +216,8 @@ void exl3_mgemv_had_in_kernel
     const int bszm_in,
     const int bszm,
     const int min_index,
-    const int max_index
+    const int max_index,
+    const int num_tokens
 )
 {
     if (blockIdx.x == 0 && threadIdx.x == 0)
@@ -225,7 +235,7 @@ void exl3_mgemv_had_in_kernel
     int seg = warp_id % k_warps;
 
     int orig_pos;
-    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, num_tokens, &orig_pos);
     if (mat_index < 0) return;
 
     const half* suh = (const half*) suh_list[mat_index];
@@ -261,6 +271,7 @@ void exl3_mgemv_dot_kernel
     const int bszm,
     const int min_index,
     const int max_index,
+    const int num_tokens,
     const int* __restrict__ size_n_list,  // per-matrix widths; size_n is the max
     void* const* __restrict__ c_list,     // per-matrix output bases (row 0; m == 1)
     const bool lds_core
@@ -276,7 +287,7 @@ void exl3_mgemv_dot_kernel
 
     const int64_t* indices = pb->indices;
     int orig_pos;
-    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, num_tokens, &orig_pos);
     if (mat_index < 0) return;
 
     // Per-matrix width (the cooperative kernel's n_j): the grid covers the
@@ -288,24 +299,29 @@ void exl3_mgemv_dot_kernel
     const uint16_t* B = (const uint16_t*) B_list[mat_index];
     const half* A_j = A_had + (int64_t) j * size_k;
 
-    // Dynamic shared memory -- same carve as the single-matrix kernel
+    // Dynamic shared memory -- same carve as the single-matrix kernel (0 bytes when !lds_core)
     extern __shared__ char shared_mem[];
-    constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
-    half* sh_b_dq = (half*) shared_mem;
-    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
-
-    float accum = lds_core
-        ? exl3_gemv_dot_tile<bits, cb>
-          (
-              A_j, B, size_k, n_tiles_j, tile_n, lane, my_sh_b, my_sh_b_quant,
-              0, size_k / 16
-          )
-        : exl3_gemv_dot_tile_direct<bits, cb>
-          (
-              A_j, B, n_tiles_j, tile_n, lane, 0, size_k / 16
-          );
+    float accum;
+    if (lds_core)
+    {
+        constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+        half* sh_b_dq = (half*) shared_mem;
+        uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+        half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+        uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+        accum = exl3_gemv_dot_tile<bits, cb>
+        (
+            A_j, B, size_k, n_tiles_j, tile_n, lane, my_sh_b, my_sh_b_quant,
+            0, size_k / 16
+        );
+    }
+    else
+    {
+        accum = exl3_gemv_dot_tile_direct<bits, cb>
+        (
+            A_j, B, n_tiles_j, tile_n, lane, 0, size_k / 16
+        );
+    }
 
     if (lane < 16)
     {
@@ -348,6 +364,7 @@ void exl3_mgemv_dot_kernel_splitk
     const int bszm,
     const int min_index,
     const int max_index,
+    const int num_tokens,
     const int* __restrict__ size_n_list,  // per-matrix widths; size_n is the max
     void* const* __restrict__ c_list,     // per-matrix output bases (row 0; m == 1)
     const bool lds_core
@@ -361,7 +378,7 @@ void exl3_mgemv_dot_kernel_splitk
 
     const int64_t* indices = pb->indices;
     int orig_pos;
-    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, num_tokens, &orig_pos);
     if (mat_index < 0) return;   // whole block exits together; no sync hazard
 
     // Per-matrix width: tile_n and mat_index are block-uniform, so the whole
@@ -376,9 +393,11 @@ void exl3_mgemv_dot_kernel_splitk
     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
     half* sh_b_dq = (half*) shared_mem;
     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
-    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
-    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+    float* sh_red = lds_core
+        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
+        : (float*) shared_mem;
+    half* my_sh_b = lds_core ? (sh_b_dq + warp_id * 16 * SH_STRIDE) : nullptr;
+    uint16_t* my_sh_b_quant = lds_core ? (sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16) : nullptr;
 
     float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
     (
@@ -422,6 +441,7 @@ void exl3_mgemv_had_out_kernel
     const int bszm,
     const int min_index,
     const int max_index,
+    const int num_tokens,
     const int* __restrict__ size_n_list,  // per-matrix widths; size_n is the max
     void* const* __restrict__ c_list      // per-matrix output bases (row 0; m == 1)
 )
@@ -435,7 +455,7 @@ void exl3_mgemv_had_out_kernel
 
     const int64_t* indices = pb->indices;
     int orig_pos;
-    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, num_tokens, &orig_pos);
     if (mat_index < 0) return;
 
     // Per-matrix width: warps beyond a narrower matrix's rotation blocks exit.
@@ -496,29 +516,49 @@ void exl3_mgemv_reduce_kernel
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= size_n) return;
 
-    int packed = exl3_mgemv_packed_count(pb->indices, bszm, min_index, max_index);
-    int stride = packed / num_tokens;
+    const int64_t* indices = pb->indices;
+    const bool compacted = (indices != nullptr && min_index >= 0 && num_tokens == 1);
+    const int stride = compacted
+        ? exl3_mgemv_packed_count(indices, bszm, min_index, max_index)
+        : (bszm / num_tokens);
 
     for (int t = 0; t < num_tokens; ++t)
     {
+        const int slot_base = t * stride;
         if constexpr (c_fp32)
         {
-            float* C_ = ((float*) pb->C) + (int64_t) t * stride * size_n + col;
+            float* C_ = ((float*) pb->C) + (int64_t) slot_base * size_n + col;
             float sum = 0.0f;
             for (int jj = 0; jj < stride; ++jj)
             {
-                sum += *C_;
+                bool active = true;
+                if (!compacted && indices)
+                {
+                    int idx = (int) indices[slot_base + jj];
+                    active = (min_index >= 0)
+                        ? (idx >= min_index && idx < max_index)
+                        : (idx >= 0);
+                }
+                if (active) sum += *C_;
                 C_ += size_n;
             }
             ((float*) pb->C)[(int64_t) t * size_n + col] = sum;
         }
         else
         {
-            half* C_ = ((half*) pb->C) + (int64_t) t * stride * size_n + col;
+            half* C_ = ((half*) pb->C) + (int64_t) slot_base * size_n + col;
             half sum = {};
             for (int jj = 0; jj < stride; ++jj)
             {
-                sum = __hadd(sum, *C_);
+                bool active = true;
+                if (!compacted && indices)
+                {
+                    int idx = (int) indices[slot_base + jj];
+                    active = (min_index >= 0)
+                        ? (idx >= min_index && idx < max_index)
+                        : (idx >= 0);
+                }
+                if (active) sum = __hadd(sum, *C_);
                 C_ += size_n;
             }
             ((half*) pb->C)[(int64_t) t * size_n + col] = sum;
@@ -575,20 +615,13 @@ bool exl3_mgemv_try_launch
     if (size_k % 128 || size_n % 128) return false;
     if ((size_n_list != nullptr) != (c_list != nullptr)) return false;
     if (size_n_list && (weights_ptr || num_tokens != 1 || min_index >= 0)) return false;
-    // v1.4.4: upstream made num_tokens > 1 legal WITH range filtering by switching the
-    // cooperative kernel to position-preserving masking (out-of-range slots -> -1 in
-    // place). This path still packs (compacts), which collapses the per-token slot runs
-    // the grouped reduce below divides by (stride = packed / num_tokens) -- wrong
-    // grouping, and packed need not even divide. Decline and let the cooperative
-    // kernel handle it; only TP-sharded / CPU-split expert maps hit this combination.
-    if (num_tokens > 1 && min_index >= 0) return false;
     if (!exl3_mgemv_enabled()) return false;
 
     // 128 = MAX_INDICES, the cooperative kernel's packing-array bound; kept for
-    // parity even though this path scans rather than packs
+    // parity even though this path scans/masks rather than packs
     int bszm = MAX(bszm_in, bszm_out);
     if (bszm < 1 || bszm > 128) return false;
-    if (num_tokens < 1) return false;
+    if (num_tokens < 1 || (bszm % num_tokens) != 0) return false;
 
     Exl3MgemvParams* pb = exl3_mgemv_param_block(device, graph == nullptr);
     if (!pb) return false;
@@ -604,7 +637,7 @@ bool exl3_mgemv_try_launch
             exl3_mgemv_had_in_kernel,
             dim3(blocks), dim3(256), 0, stream,
             A_ptr, C_ptr, indices_ptr, weights_ptr, pb,
-            suh_ptr_ptr, A_had_ptr, size_k, bszm_in, bszm, min_index, max_index
+            suh_ptr_ptr, A_had_ptr, size_k, bszm_in, bszm, min_index, max_index, num_tokens
         );
         if (graph)
         {
@@ -634,21 +667,21 @@ bool exl3_mgemv_try_launch
 
         dim3 grid(splitk ? n_tiles : CEIL_DIVIDE(n_tiles, warps), bszm);
         dim3 block(warps * 32);
-        size_t smem = splitk ? exl3_gemv_smem_bytes_splitk(warps)
-                             : exl3_gemv_smem_bytes(warps);
+        size_t smem = splitk ? exl3_gemv_smem_bytes_splitk(warps, lds_core)
+                             : exl3_gemv_smem_bytes(warps, lds_core);
 
         #define LAUNCH_MGEMV_FP(bits_val, codebook, warps_val, kernel_name) \
             if (c_fp32) { \
                 hipLaunchKernelGGL( \
                     (kernel_name<bits_val, true, codebook, warps_val>), \
                     grid, block, smem, stream, \
-                    pb, B_ptr_ptr, A_had_ptr, size_k, size_n, bszm, min_index, max_index, \
+                    pb, B_ptr_ptr, A_had_ptr, size_k, size_n, bszm, min_index, max_index, num_tokens, \
                     size_n_list, c_list, lds_core); \
             } else { \
                 hipLaunchKernelGGL( \
                     (kernel_name<bits_val, false, codebook, warps_val>), \
                     grid, block, smem, stream, \
-                    pb, B_ptr_ptr, A_had_ptr, size_k, size_n, bszm, min_index, max_index, \
+                    pb, B_ptr_ptr, A_had_ptr, size_k, size_n, bszm, min_index, max_index, num_tokens, \
                     size_n_list, c_list, lds_core); \
             }
 
@@ -697,7 +730,7 @@ bool exl3_mgemv_try_launch
             (
                 exl3_mgemv_had_out_kernel<true>,
                 dim3(blocks), dim3(256), 0, stream,
-                pb, svh_ptr_ptr, size_n, bszm, min_index, max_index,
+                pb, svh_ptr_ptr, size_n, bszm, min_index, max_index, num_tokens,
                 size_n_list, c_list
             );
         else
@@ -705,7 +738,7 @@ bool exl3_mgemv_try_launch
             (
                 exl3_mgemv_had_out_kernel<false>,
                 dim3(blocks), dim3(256), 0, stream,
-                pb, svh_ptr_ptr, size_n, bszm, min_index, max_index,
+                pb, svh_ptr_ptr, size_n, bszm, min_index, max_index, num_tokens,
                 size_n_list, c_list
             );
     }
