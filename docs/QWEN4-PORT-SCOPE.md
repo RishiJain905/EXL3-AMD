@@ -389,8 +389,9 @@ Open: quantized or narrower QSA cache planes for long context, and the per-layer
 
 ## Open risks
 
-- **Quality.** EXL3 quality at 2.75–3.25 bpw on Qwen4 is unmeasured. It
-  decides whether everything fits in VRAM.
+- **Quality.** Measured 2026-12-07 (docs/VALIDATION.md, EXL3 vs Unsloth GGUF): at
+  matched size, EXL3 at 2.79 and 3.11 bpw has lower KLD than UD-IQ2_XS and UD-IQ2_M.
+  Bit allocation (down_proj above gate/up) is the open lever.
 - **Graph capture.** Full-step HIP graph capture on gfx1101 under WSL has only
   the Inkling2 precedent.
 - **Conversion memory.** Expert layers are 1.6 GB BF16 each. Inkling2 (which

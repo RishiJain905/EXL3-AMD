@@ -1,5 +1,39 @@
 # Release validation
 
+## Qwen4 EXL3 vs Unsloth GGUF at matched size: 2026-12-07
+
+RX 7800 XT (gfx1101), WSL ROCm 7.2, build `qwen4-ops-v2`.
+
+**Method.** All models are scored on the six Phase 0 prompts (4,929 tokens) against the same BF16
+reference logits, with the IQ4_NL engram and `EXL3_QWEN4_DETERMINISTIC=1`.
+- **EXL3:** `eval_qwen4_kld.py --chunk 128`.
+- **GGUF:** `scripts/gguf_to_hf_qwen4.py` dequantizes Unsloth's UD quant (shard 1; shard 2 is the shared engram) to an HF checkpoint. `verify_qwen4_real_parity.py` then scores it on the engine's unquantized path. The converter's check: every F32/F16/BF16 tensor equals the BF16 checkpoint exactly; quantized types show their expected relative error (IQ2_XS 0.32, IQ2_S 0.26-0.28, IQ3_XXS 0.19, IQ3_S 0.14, Q4_K 0.085, Q5_K 0.046, Q6_K 0.027, Q8_0 0.009). MTP tensors are copied from BF16 (Unsloth packs the MTP input fusion differently); scoring does not use them.
+- **Bias toward GGUF:** llama.cpp also quantizes activations to Q8 in its matmuls, which this path does not do.
+- **GPU size:** all weights except the token embedding (both runtimes keep it on the host), MTP included.
+- **KLD:** token-weighted over all positions (long_code dominates); assistant-only is the mean over the six prompts.
+- **Unsloth's published numbers** (11 private sets, llama.cpp) are on a different scale: their UD-IQ2_XS mean KLD is 0.16, while ours is 1.10 on the same weights. The ratio IQ2_M / IQ2_XS agrees: 0.67 for theirs, 0.71 all-position and 0.58 assistant-only for ours.
+
+| Model | GPU GB | KLD all | top-1 all | KLD asst | top-1 asst |
+|---|---|---|---|---|---|
+| BF16 weights (engine floor) | - | 0.385 | 88.4% | 0.018 | 98.3% |
+| GGUF UD-IQ2_XS | 12.66 | 1.105 | 76.7% | 0.117 | 89.3% |
+| EXL3 p2 (experts 2 bit L0-14, 3 bit L15-39) | 12.83 | **0.865** | **79.2%** | **0.104** | **89.7%** |
+| EXL3 p2s (p2 + 3-bit down_proj L0-14, spliced from p1) | 13.34 | 0.749 | 80.4% | 0.082 | 91.6% |
+| EXL3 p1 (experts 3 bit) | 14.34 | **0.655** | **83.0%** | **0.053** | **93.1%** |
+| GGUF UD-IQ2_M | 14.80 | 0.787 | 80.5% | 0.068 | 92.6% |
+
+- **EXL3 vs GGUF at matched size:** EXL3 wins both pairs on every aggregate.
+  - p2 vs UD-IQ2_XS: 22% lower all-position KLD at +1.3% size.
+  - p1 vs UD-IQ2_M: 17% lower all-position KLD and 22% lower assistant KLD, at 3% smaller.
+  - Per prompt, GGUF is better on the assistant turns of the short coding and math prompts (p2 vs IQ2_XS) and on long_code's assistant turn (p1 vs IQ2_M).
+  - These are six prompts, so differences under about 10% are within noise.
+- **Allocation:** within a layer, Unsloth gives `down_proj` one step more than gate/up (IQ2_XS: L0-23 IQ2_XS/IQ2_S, L24-39 IQ2_S/IQ3_XXS; IQ2_M: L0-7 IQ2_S/IQ3_XXS, L8-39 IQ3_XXS/IQ3_S).
+  - p2s tests that: the existing p1 down_proj tensors replace p2's in layers 0-14. The grouped MoE kernels take per-projection bit widths.
+  - It spends 34% of the p2-to-p1 bytes and recovers 55% of the all-position and 43% of the assistant KLD gap. Down_proj bits are worth about 1.3-1.6x the average expert bit, and about 2.5x an early gate/up bit.
+  - p2s also beats UD-IQ2_M on all-position KLD at 1.46 GB less (assistant KLD 0.082 vs 0.068).
+  - A spliced tensor was quantized with Hessians from p1's 3-bit upstream, so p2s approximates a direct conversion.
+- **Converter:** `convert_qwen4_exl3.py --expert-down-bits` now sets down_proj bits per layer.
+
 ## Qwen4 Phase 6: memory fallbacks and serving: 2026-12-07
 
 Model `.runtime/qwen4-convert/p1-mtp-out`, RX 7800 XT (gfx1101), WSL ROCm 7.2, build
